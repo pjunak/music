@@ -84,6 +84,9 @@ Console and should keep its own local on/off.
    ```
    `protocol_version` is required and must be `2` (absolute per-device volumes);
    the server rejects any other value as an invalid action.
+   Add `"local_output": true` while you play by your own local on/off without being an
+   active output (see [Auth](#auth)), and register again when that changes, so the server
+   knows someone is listening.
    Registration is enough to make the device available in the Console's **Outputs** picker;
    any connected device can be activated for the current session. Saving it in Settings →
    Devices is optional. The saved **output by default** flag auto-activates that stable
@@ -115,7 +118,7 @@ libraries answer pings on their own as long as you keep reading the socket.
 
 | Field | Meaning |
 |---|---|
-| `is_playing` | Whether the **ambient** lane should be playing |
+| `is_playing` | Whether the **ambient** lane should be playing. An interrupt plays regardless and does not change it |
 | `default_device_volume` | Initial server-owned output level before this client has an explicit entry |
 | `device_volumes[client_id]` | This output's canonical software volume `0.0–1.0` |
 | `position_epoch` | Bumped **only** on deliberate position moves (play/seek/skip/loop restart/interrupt transitions) — your seek trigger |
@@ -211,17 +214,21 @@ A guest **cannot** mutate server state; a mutating action is answered with
 For an output, following without driving is exactly right. The narrow consequences:
 
 - **Identity and default-on survive reconnects; live membership does not.** The server removes a
-  disconnected socket from `active_output_device_ids`. If that leaves playback without any
-  output for 30 s, the server pauses it (`is_playing: false`); an output that returns sooner
-  finds it still playing. On reconnect, a remembered **output by
+  disconnected socket from `active_output_device_ids`. Playback that runs with nobody
+  listening for 30 s is paused (`is_playing: false`); an output that returns sooner finds it
+  still playing. Switching the last output off pauses at once. A listener is an active
+  output, a registered device with `local_output: true`, or a polling client that passed
+  its `client_id` within the last 10 s. On reconnect, a remembered **output by
   default** device is auto-activated (unless the active mode plays through one output and
   another is already on); any other connected device can be enabled from the Console.
   An appliance may instead keep a local on/off (the reference client's default) and ignore live
   membership unless `--respect-console` is set.
 - **Position reporting is allowed (and optional).** A guest that is currently an *active*
-  output may send `{"type": "position_report", "position_ms": …}` (~1 Hz) — being toggled on
-  by the operator is the authorization. It's a drift correction, not a requirement: the
-  server's clock ticks on its own either way.
+  output may send `{"type": "position_report", "position_ms": …, "track_id": …}` (~1 Hz) —
+  being toggled on by the operator is the authorization. It's a drift correction, not a
+  requirement: the server's clock ticks on its own either way. Always send `track_id`, the
+  track your position belongs to: a report that crosses a track change would otherwise move
+  the *next* track, and the server drops one whose track is no longer playing.
 - **Volume is server-owned per device.** Read `device_volumes[client_id]`; a separate local
   control is only a hardware/appliance gain that controllers cannot observe.
 

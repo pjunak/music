@@ -41,8 +41,8 @@ export function AudioEngine() {
         wsClient.send({ type: "ambient_skip_next", from_track_id: fromTrackId }),
       onInterruptSkipNext: (fromTrackId) =>
         wsClient.send({ type: "interrupt_skip_next", from_track_id: fromTrackId }),
-      onPositionReport: (ms) => {
-        wsClient.send({ type: "position_report", position_ms: ms });
+      onPositionReport: (ms, trackId) => {
+        wsClient.send({ type: "position_report", position_ms: ms, track_id: trackId });
       },
     });
     return () => {

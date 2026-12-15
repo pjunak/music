@@ -367,7 +367,10 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
     let connection_id = *connection_id;
     match action {
         ClientAction::Register {
-            name, client_id, ..
+            name,
+            client_id,
+            local_output,
+            ..
         } => {
             let client_id = client_id.into_inner();
             let name = name.into_inner();
@@ -392,6 +395,7 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
                 name,
                 remembered_name: remembered.as_ref().map(|device| device.name.clone()),
                 is_default_output: remembered.is_some_and(|device| device.is_output),
+                local_output,
             };
             if playback
                 .register_connection(connection_id, registration)
@@ -403,7 +407,14 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
                 queue_error(writer, "device registration failed", None, cancellation).await;
             }
         }
-        ClientAction::PositionReport { position_ms } => {
+        ClientAction::PositionReport {
+            position_ms,
+            track_id,
+        } => {
+            let Ok(track_id) = track_id.map(TrackId::new).transpose() else {
+                queue_error(writer, "track ID must be positive", None, cancellation).await;
+                return;
+            };
             let client_id = projection.borrow().client_id.clone();
             let Some(client_id) = client_id else {
                 queue_error(
@@ -420,6 +431,7 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
                     PlaybackCommand::ReportPosition {
                         device_id: client_id,
                         position_ms: u64::try_from(position_ms.get()).unwrap_or_default(),
+                        track_id,
                     },
                 ))
                 .await;

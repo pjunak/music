@@ -55,6 +55,7 @@ function GuestSpeaker() {
   function toggle() {
     const next = !active;
     setForceLocal(next);
+    wsClient.sendRegister();
     playbackEngine.unlock();
     const player = usePlayerStore.getState();
     if (player.state !== null) playbackEngine.applyState(player.state, next);

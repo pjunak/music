@@ -125,18 +125,8 @@ async fn run_connection(
     .map_err(retryable_websocket)?;
     runtime.begin_connection().await;
     let (mut writer, mut reader) = socket.split();
-    send_action(
-        &mut writer,
-        ClientAction::Register {
-            name: BoundedText::new(runtime.config().name.clone())
-                .map_err(|error| ConnectionError::Fatal(error.to_string()))?,
-            client_id: BoundedText::new(runtime.config().client_id.clone())
-                .map_err(|error| ConnectionError::Fatal(error.to_string()))?,
-            protocol_version: ProtocolVersion::new(2)
-                .map_err(|error| ConnectionError::Fatal(error.to_string()))?,
-        },
-    )
-    .await?;
+    let mut local_output = runtime.local_output().await;
+    send_action(&mut writer, register_action(&runtime, local_output)?).await?;
     tracing::info!(
         url = %websocket_url,
         name = %runtime.config().name,
@@ -175,14 +165,28 @@ async fn run_connection(
                 }
             }
             _ = reports.tick() => {
-                if let Some(position_ms) = runtime
-                    .position_report_millis()
+                // The local switch can change at any time; keep the server's
+                // view of it current.
+                let current_local_output = runtime.local_output().await;
+                if current_local_output != local_output {
+                    local_output = current_local_output;
+                    send_action(&mut writer, register_action(&runtime, local_output)?).await?;
+                }
+                if let Some((track_id, position_ms)) = runtime
+                    .position_report()
                     .await
                     .map_err(ConnectionError::Audio)?
                 {
                     let position_ms = NonNegativeI64::new(position_ms)
                         .map_err(|error| ConnectionError::Fatal(error.to_string()))?;
-                    send_action(&mut writer, ClientAction::PositionReport { position_ms }).await?;
+                    send_action(
+                        &mut writer,
+                        ClientAction::PositionReport {
+                            position_ms,
+                            track_id: Some(track_id),
+                        },
+                    )
+                    .await?;
                 }
             }
             message = reader.next() => {
@@ -206,6 +210,20 @@ async fn run_connection(
             }
         }
     }
+}
+
+fn register_action(
+    runtime: &OutputRuntime,
+    local_output: bool,
+) -> Result<ClientAction, ConnectionError> {
+    let fatal = |error: &dyn std::fmt::Display| ConnectionError::Fatal(error.to_string());
+    Ok(ClientAction::Register {
+        name: BoundedText::new(runtime.config().name.clone()).map_err(|error| fatal(&error))?,
+        client_id: BoundedText::new(runtime.config().client_id.clone())
+            .map_err(|error| fatal(&error))?,
+        protocol_version: ProtocolVersion::new(2).map_err(|error| fatal(&error))?,
+        local_output,
+    })
 }
 
 async fn send_action<S>(writer: &mut S, action: ClientAction) -> Result<(), ConnectionError>

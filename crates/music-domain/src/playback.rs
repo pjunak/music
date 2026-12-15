@@ -316,6 +316,9 @@ pub enum PlaybackCommand {
     ReportPosition {
         device_id: String,
         position_ms: u64,
+        /// The track the position belongs to. A report for a track the lane
+        /// has already left is dropped instead of moving the new track.
+        track_id: Option<TrackId>,
     },
     AmbientPlayTrack(TrackId),
     AmbientSetQueue(Vec<TrackId>),
@@ -493,16 +496,26 @@ pub fn reduce(
         PlaybackCommand::ReportPosition {
             device_id,
             position_ms,
+            track_id,
         } => {
-            report_position(
-                &mut next,
-                device_id,
-                position_ms.min(MAX_POSITION_MS),
-                context.clock,
-            );
-            publish_state = false;
-            persistence = PersistenceIntent::Throttled;
-            true
+            let playing_track_id = next
+                .interrupt
+                .as_ref()
+                .map(|interrupt| interrupt.current_track_id)
+                .or(next.ambient.current_track_id);
+            if track_id.is_some() && track_id != playing_track_id {
+                false
+            } else {
+                report_position(
+                    &mut next,
+                    device_id,
+                    position_ms.min(MAX_POSITION_MS),
+                    context.clock,
+                );
+                publish_state = false;
+                persistence = PersistenceIntent::Throttled;
+                true
+            }
         }
         PlaybackCommand::AmbientPlayTrack(track_id) => {
             ambient_play_track(&mut next, track_id, context.clock.monotonic_ms)?;
@@ -1113,7 +1126,8 @@ fn fire_interrupt(
         fade_out_ms,
         duck_to,
     });
-    state.is_playing = true;
+    // `is_playing` describes the ambient lane only: an interrupt plays on its
+    // own, and paused music stays paused once the interrupt hands back.
     increment_position_epoch(state)?;
     Ok(true)
 }
@@ -1490,6 +1504,76 @@ mod tests {
             materialize_positions(&ducked, 5_000).ambient.position_ms,
             4_000
         );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupt_leaves_paused_music_paused() -> Result<(), Box<dyn Error>> {
+        let playing = apply(
+            &PlaybackState::default(),
+            PlaybackCommand::AmbientPlayTrack(track(1)?),
+            0,
+        )?;
+        let paused = apply(&playing, PlaybackCommand::SetPlaying(false), 1_000)?;
+        let fired = apply(
+            &paused,
+            PlaybackCommand::FireInterruptSequence {
+                track_ids: vec![track(2)?],
+                fade: InterruptFade {
+                    return_to_ambient: true,
+                    fade_in_ms: 0,
+                    fade_out_ms: 0,
+                    duck_to: None,
+                },
+            },
+            2_000,
+        )?;
+        assert!(!fired.is_playing);
+        assert!(fired.interrupt.is_some());
+
+        let ended = apply(&fired, PlaybackCommand::CancelInterrupt, 5_000)?;
+        assert!(!ended.is_playing);
+        assert_eq!(ended.ambient.position_anchor_ms, None);
+        assert_eq!(ended.ambient.position_ms, 1_000);
+        Ok(())
+    }
+
+    #[test]
+    fn position_report_for_a_track_the_lane_left_is_dropped() -> Result<(), Box<dyn Error>> {
+        let report = |track_id, position_ms| PlaybackCommand::ReportPosition {
+            device_id: "tv".to_owned(),
+            position_ms,
+            track_id,
+        };
+        let first = apply(
+            &PlaybackState::default(),
+            PlaybackCommand::AmbientPlaySequence {
+                track_ids: vec![track(1)?, track(2)?],
+                start_index: 0,
+                source_playlist_id: None,
+            },
+            0,
+        )?;
+        let second = apply(
+            &first,
+            PlaybackCommand::AmbientSkipNext {
+                follow_next_id: None,
+                expected_track_id: Some(track(1)?),
+            },
+            200_000,
+        )?;
+
+        // Sent while the first track was ending, received after the advance.
+        let stale = reduce(&second, report(Some(track(1)?), 200_000), context(200_050)?)?;
+        assert!(!stale.changed);
+        assert_eq!(stale.persistence, PersistenceIntent::None);
+        assert_eq!(stale.next_state, second);
+
+        let current = apply(&second, report(Some(track(2)?), 400), 200_500)?;
+        assert_eq!(current.ambient.position_ms, 400);
+        // A client that does not name its track is still believed.
+        let untagged = apply(&second, report(None, 700), 200_500)?;
+        assert_eq!(untagged.ambient.position_ms, 700);
         Ok(())
     }
 

@@ -239,9 +239,10 @@ export class PlaybackEngine {
    *  are harmless. */
   private onSkipNext: ((fromTrackId: number | null) => void) | null = null;
   private onInterruptSkipNext: ((fromTrackId: number | null) => void) | null = null;
-  /** Reports the element position upstream. Best-effort: the server clock
-   *  ticks on its own, reports only correct drift. */
-  private onPositionReport: ((ms: number) => void) | null = null;
+  /** Reports the element position upstream, tagged with the track it belongs
+   *  to so the server can drop a report that crossed a track change.
+   *  Best-effort: the server clock ticks on its own, reports only correct drift. */
+  private onPositionReport: ((ms: number, trackId: number | null) => void) | null = null;
 
   // ----- wiring -------------------------------------------------------
 
@@ -313,7 +314,7 @@ export class PlaybackEngine {
   setHandlers(handlers: {
     onSkipNext: (fromTrackId: number | null) => void;
     onInterruptSkipNext: (fromTrackId: number | null) => void;
-    onPositionReport: (ms: number) => void;
+    onPositionReport: (ms: number, trackId: number | null) => void;
   }): void {
     this.onSkipNext = handlers.onSkipNext;
     this.onInterruptSkipNext = handlers.onInterruptSkipNext;
@@ -978,13 +979,17 @@ export class PlaybackEngine {
       // TVs / WebViews): if playback has stalled at the tail, advance the
       // queue ourselves rather than waiting for an event that isn't coming.
       this.maybeAdvanceAtEnd();
-      if (!this.onPositionReport) return;
-      const ms = this.currentPositionMs();
-      if (!Number.isFinite(ms) || ms < 0) return;
       // Best-effort drift correction for the server clock; a send that gets
       // dropped mid-reconnect costs nothing (the clock ticks server-side).
-      this.onPositionReport(Math.floor(ms));
+      this.sendPositionReport();
     }, POSITION_REPORT_INTERVAL_MS);
+  }
+
+  private sendPositionReport(): void {
+    if (!this.onPositionReport) return;
+    const ms = this.currentPositionMs();
+    if (!Number.isFinite(ms) || ms < 0) return;
+    this.onPositionReport(Math.floor(ms), this.lastInterruptId ?? this.lastAmbientId);
   }
 
   /** Stall backstop. Fires a queue-advance when the current ambient element
@@ -1044,10 +1049,8 @@ export class PlaybackEngine {
    *  so a stray call (guest, a device that isn't an output, a paused lane) is
    *  a silent no-op rather than a report the server would reject. */
   flushPositionReport(): void {
-    if (!this.isMyOutput || !this.lastIsPlaying || !this.onPositionReport) return;
-    const ms = this.currentPositionMs();
-    if (!Number.isFinite(ms) || ms < 0) return;
-    this.onPositionReport(Math.floor(ms));
+    if (!this.isMyOutput || !this.lastIsPlaying) return;
+    this.sendPositionReport();
   }
 
   private currentPositionMs(): number {

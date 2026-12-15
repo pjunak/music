@@ -260,6 +260,8 @@ describe("compat-mode.js epoch reconciliation", () => {
     const report = ws.sent.find((a) => a.type === "position_report");
     expect(report).toBeDefined();
     expect(report?.position_ms).toBe(12_300);
+    // Named so the server can drop a report that crossed a track change.
+    expect(report?.track_id).toBe(7);
   });
 
   it("stays silent on reports when it is not an active output", () => {

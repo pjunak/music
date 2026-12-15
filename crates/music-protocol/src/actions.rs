@@ -46,6 +46,10 @@ pub enum ClientAction {
         client_id: BoundedText<1, 64>,
         #[ts(type = "number")]
         protocol_version: ProtocolVersion,
+        /// The device plays by its own local switch even while it is not an
+        /// active output, so the server knows someone is still listening.
+        #[serde(default)]
+        local_output: bool,
     },
     Pause,
     Resume,
@@ -66,6 +70,10 @@ pub enum ClientAction {
     PositionReport {
         #[ts(type = "number")]
         position_ms: NonNegativeI64,
+        /// The track the position belongs to; a report for a track the
+        /// server has already left is ignored.
+        #[serde(default)]
+        track_id: Option<i64>,
     },
     AmbientPlayTrack {
         track_id: i64,

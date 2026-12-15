@@ -9,7 +9,8 @@ import { ShortcutSheet } from "@/components/ShortcutSheet";
 import { Toaster } from "@/components/Toaster";
 import { useAuthStore } from "@/core/auth";
 import { AudioEngine } from "@/core/audioEngine";
-import { usePlayerStore } from "@/core/playerStore";
+import { createOutputRejoin } from "@/core/outputRejoin";
+import { selectIsMyOutput, usePlayerStore } from "@/core/playerStore";
 import { toast } from "@/core/toast";
 import { useKeyboardShortcuts } from "@/core/useKeyboardShortcuts";
 import { useSfxHotkeys } from "@/core/useSfxHotkeys";
@@ -84,6 +85,17 @@ export default function AppShell() {
   useEffect(() => {
     const unsubMsg = wsClient.subscribe(applyMessage);
     const unsubStatus = wsClient.onStatus(setStatus);
+    // A dropped socket costs this browser its speaker role server-side; take
+    // it back on reconnect. Scoped to this effect, so signing in or out
+    // (which reconnects on purpose) starts with nothing to restore.
+    const rejoin = createOutputRejoin({
+      isOutput: () => selectIsMyOutput(usePlayerStore.getState()),
+      canChangeOutputs: () => useAuthStore.getState().status === "authenticated",
+      deviceId: () => usePlayerStore.getState().myDeviceId,
+      send: (action) => wsClient.send(action),
+    });
+    const unsubRejoinStatus = wsClient.onStatus(rejoin.onStatus);
+    const unsubRejoinMsg = wsClient.subscribe(rejoin.onMessage);
     // Surface server-side errors (e.g. rejected actions or "guest cannot
     // mutate") via the toast layer. Session
     // loss is the exception: the server tags those frames with a code, and
@@ -103,6 +115,8 @@ export default function AppShell() {
     return () => {
       unsubMsg();
       unsubStatus();
+      unsubRejoinStatus();
+      unsubRejoinMsg();
       unsubErr();
       wsClient.disconnect();
     };

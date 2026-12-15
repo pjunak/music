@@ -39,7 +39,7 @@ interface CompatServerMessage {
 
 interface CompatClientAction {
   type: string;
-  [key: string]: string | number;
+  [key: string]: string | number | null;
 }
 
 type CompatSend = (action: CompatClientAction) => void;

@@ -113,15 +113,21 @@ impl OutputRuntime {
         self.player.fire_sfx(url.as_str(), volume).await
     }
 
-    pub async fn position_report_millis(&self) -> Result<Option<i64>, MpvError> {
-        if !self.reconciler.lock().await.may_report_position() {
+    /// The playing track and the player's position in it, when this output
+    /// may report its position.
+    pub async fn position_report(&self) -> Result<Option<(i64, i64)>, MpvError> {
+        let Some(track_id) = self.reconciler.lock().await.position_report_track() else {
             return Ok(None);
-        }
+        };
         Ok(self
             .player
             .time_position_seconds()
             .await?
-            .map(seconds_to_millis))
+            .map(|seconds| (track_id, seconds_to_millis(seconds))))
+    }
+
+    pub async fn local_output(&self) -> bool {
+        self.reconciler.lock().await.local_output()
     }
 
     pub async fn audio_healthcheck(&self) -> Result<(), MpvError> {

@@ -27,6 +27,7 @@ const MAX_CLIENT_NAME_LENGTH: usize = 128;
 const DEFAULT_TRACK_END_GRACE: Duration = Duration::from_millis(750);
 const DEFAULT_INTERRUPT_UNKNOWN_DURATION: Duration = Duration::from_secs(300);
 const DEFAULT_OUTPUT_LOSS_GRACE: Duration = Duration::from_secs(30);
+const DEFAULT_POLLING_OUTPUT_WINDOW: Duration = Duration::from_secs(10);
 const MAX_EFFECT_SLEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -117,6 +118,10 @@ pub struct ClientRegistration {
     pub name: String,
     pub remembered_name: Option<String>,
     pub is_default_output: bool,
+    /// The device plays by its own local switch, without being an active
+    /// output. It counts as a listener when deciding whether anyone hears
+    /// the room.
+    pub local_output: bool,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -133,9 +138,13 @@ pub struct PlaybackActorConfig {
     pub position_flush_interval: Duration,
     pub track_end_grace: Duration,
     pub interrupt_unknown_duration: Duration,
-    /// How long playback keeps running after its last output disconnects, so
-    /// a reconnecting output resumes instead of finding the room paused.
+    /// How long playback keeps running with nobody listening before it
+    /// pauses, so a reconnecting output resumes instead of finding the room
+    /// paused.
     pub output_loss_grace: Duration,
+    /// How long after its last poll a polling output still counts as
+    /// listening.
+    pub polling_output_window: Duration,
 }
 
 impl Default for PlaybackActorConfig {
@@ -148,6 +157,7 @@ impl Default for PlaybackActorConfig {
             track_end_grace: DEFAULT_TRACK_END_GRACE,
             interrupt_unknown_duration: DEFAULT_INTERRUPT_UNKNOWN_DURATION,
             output_loss_grace: DEFAULT_OUTPUT_LOSS_GRACE,
+            polling_output_window: DEFAULT_POLLING_OUTPUT_WINDOW,
         }
     }
 }
@@ -312,7 +322,23 @@ impl PlaybackActorHandle {
     }
 
     pub async fn snapshot(&self) -> Result<PlaybackPublication, PlaybackActorError> {
-        self.request(|reply| ActorMessage::Snapshot { reply }).await
+        self.request(|reply| ActorMessage::Snapshot {
+            polling_output: false,
+            reply,
+        })
+        .await
+    }
+
+    /// A snapshot for an output that follows by polling. Such an output
+    /// never registers, so its polls are the only sign that it is listening.
+    pub async fn snapshot_for_polling_output(
+        &self,
+    ) -> Result<PlaybackPublication, PlaybackActorError> {
+        self.request(|reply| ActorMessage::Snapshot {
+            polling_output: true,
+            reply,
+        })
+        .await
     }
 
     /// Advance using the actor-owned state and catalog as one serialized
@@ -452,6 +478,7 @@ enum ActorMessage {
         reply: oneshot::Sender<Result<PlaybackCommandResult, PlaybackActorError>>,
     },
     Snapshot {
+        polling_output: bool,
         reply: oneshot::Sender<Result<PlaybackPublication, PlaybackActorError>>,
     },
     AmbientSkipNext {
@@ -501,8 +528,11 @@ struct PlaybackActor<S, C, R> {
     storage_revision: i64,
     dirty_position: bool,
     loop_deadlines_ms: BTreeMap<String, u64>,
-    /// Set when a disconnect leaves playback without any output.
+    /// Set while playback runs without an active output; when it passes with
+    /// nobody listening, playback pauses.
     output_loss_deadline_ms: Option<u64>,
+    /// When a polling output last asked for the state.
+    last_output_poll_ms: Option<u64>,
     catalog: CatalogSnapshot,
     connections: BTreeMap<ConnectionId, ConnectionRecord>,
     next_connection_id: u64,
@@ -577,6 +607,7 @@ where
         dirty_position: false,
         loop_deadlines_ms,
         output_loss_deadline_ms: None,
+        last_output_poll_ms: None,
         catalog,
         connections: BTreeMap::new(),
         next_connection_id: 1,
@@ -601,9 +632,7 @@ where
         flush.tick().await;
 
         loop {
-            if !self.playing_without_output() {
-                self.output_loss_deadline_ms = None;
-            }
+            self.track_output_loss()?;
             let effect_delay = self.next_effect_delay()?;
             tokio::select! {
                 _ = self.cancellation.cancelled() => break,
@@ -637,8 +666,39 @@ where
             .map(effect_delay))
     }
 
-    fn playing_without_output(&self) -> bool {
+    fn playing_without_active_output(&self) -> bool {
         self.state.is_playing && self.state.active_output_device_ids.is_empty()
+    }
+
+    /// Whether a device that is not an active output is playing anyway: one
+    /// registered as playing by its local switch, or a polling output.
+    fn has_local_listener(&self, now_monotonic_ms: u64) -> bool {
+        self.connections.values().any(|record| {
+            record
+                .registration
+                .as_ref()
+                .is_some_and(|registration| registration.local_output)
+        }) || self.last_output_poll_ms.is_some_and(|polled| {
+            now_monotonic_ms.saturating_sub(polled)
+                <= duration_ms(self.config.polling_output_window)
+        })
+    }
+
+    /// Start the grace period whenever playback runs without an active
+    /// output, however it got there, and drop it once that ends.
+    fn track_output_loss(&mut self) -> Result<(), PlaybackActorError> {
+        if !self.playing_without_active_output() {
+            self.output_loss_deadline_ms = None;
+        } else if self.output_loss_deadline_ms.is_none() {
+            self.output_loss_deadline_ms = Some(self.output_loss_deadline(self.clock.sample()?));
+        }
+        Ok(())
+    }
+
+    fn output_loss_deadline(&self, sample: ClockSample) -> u64 {
+        sample
+            .monotonic_ms
+            .saturating_add(duration_ms(self.config.output_loss_grace))
     }
 
     fn track_effect_plan(&self, sample: ClockSample) -> Option<TrackEffectPlan> {
@@ -733,12 +793,18 @@ where
             .output_loss_deadline_ms
             .is_some_and(|deadline| deadline <= sample.monotonic_ms)
         {
-            self.output_loss_deadline_ms = None;
-            if self.playing_without_output() {
-                self.execute(ResolvedPlaybackCommand::direct(
-                    PlaybackCommand::SetPlaying(false),
-                ))
-                .await?;
+            if self.has_local_listener(sample.monotonic_ms) {
+                // Someone the server cannot see as an output is playing;
+                // look again after another grace period.
+                self.output_loss_deadline_ms = Some(self.output_loss_deadline(sample));
+            } else {
+                self.output_loss_deadline_ms = None;
+                if self.playing_without_active_output() {
+                    self.execute(ResolvedPlaybackCommand::direct(
+                        PlaybackCommand::SetPlaying(false),
+                    ))
+                    .await?;
+                }
             }
         }
 
@@ -813,11 +879,16 @@ where
                     return Err(error);
                 }
             }
-            ActorMessage::Snapshot { reply } => {
-                let result = self
-                    .clock
-                    .sample()
-                    .map(|sample| publication(&self.state, &self.connections, sample));
+            ActorMessage::Snapshot {
+                polling_output,
+                reply,
+            } => {
+                let result = self.clock.sample().map(|sample| {
+                    if polling_output {
+                        self.last_output_poll_ms = Some(sample.monotonic_ms);
+                    }
+                    publication(&self.state, &self.connections, sample)
+                });
                 let _ = reply.send(result);
             }
             ActorMessage::AmbientSkipNext {
@@ -955,6 +1026,10 @@ where
         let sample = self.clock.sample()?;
         let random_queue_index =
             random_queue_index(&self.state, &resolved.command, &mut self.random);
+        let deselects_outputs = matches!(
+            &resolved.command,
+            PlaybackCommand::SetActiveOutputs(device_ids) if device_ids.is_empty()
+        );
         let mut reduction = reduce(
             &self.state,
             resolved.command,
@@ -963,6 +1038,20 @@ where
                 random_queue_index,
             },
         )?;
+        // Switching the last output off stops the room at once, unless a
+        // device the server cannot see as an output is still playing.
+        if deselects_outputs
+            && reduction.changed
+            && reduction.next_state.is_playing
+            && !self.has_local_listener(sample.monotonic_ms)
+        {
+            reduction.next_state = reduce(
+                &reduction.next_state,
+                PlaybackCommand::SetPlaying(false),
+                direct_context(sample),
+            )?
+            .next_state;
+        }
         // A mode switch also switches the output policy, in the same commit.
         if let Some(modes) = &self.catalog.modes {
             let multiple_outputs =
@@ -1146,27 +1235,15 @@ where
             durable_changed = reduction.changed;
             candidate_state = reduction.next_state;
         }
-        let lost_last_output = durable_changed
-            && candidate_state.is_playing
-            && candidate_state.active_output_device_ids.is_empty();
         let presence_changed = before_projection != connected_clients(&candidate_connections);
-        let result = self
-            .commit_external_change(
-                candidate_state,
-                candidate_connections,
-                durable_changed,
-                presence_changed,
-                sample,
-            )
-            .await?;
-        if lost_last_output {
-            self.output_loss_deadline_ms = Some(
-                sample
-                    .monotonic_ms
-                    .saturating_add(duration_ms(self.config.output_loss_grace)),
-            );
-        }
-        Ok(result)
+        self.commit_external_change(
+            candidate_state,
+            candidate_connections,
+            durable_changed,
+            presence_changed,
+            sample,
+        )
+        .await
     }
 
     fn refresh_client_metadata(
@@ -2045,6 +2122,8 @@ mod tests {
     fn test_config() -> PlaybackActorConfig {
         PlaybackActorConfig {
             position_flush_interval: Duration::from_secs(3_600),
+            // Most tests play without an output; keep the pause out of them.
+            output_loss_grace: Duration::from_secs(86_400),
             ..PlaybackActorConfig::default()
         }
     }
@@ -2055,6 +2134,7 @@ mod tests {
             name: format!("{client_id} player"),
             remembered_name: None,
             is_default_output: default_output,
+            local_output: false,
         }
     }
 
@@ -2267,6 +2347,7 @@ mod tests {
                 PlaybackCommand::ReportPosition {
                     device_id: "output".to_owned(),
                     position_ms: 1_750,
+                    track_id: None,
                 },
             ))
             .await?;
@@ -2385,6 +2466,107 @@ mod tests {
             Ok::<(), tokio::sync::watch::error::RecvError>(())
         })
         .await??;
+
+        spawned.handle.shutdown();
+        spawned.task.await??;
+        Ok(())
+    }
+
+    async fn wait_until_paused(handle: &super::PlaybackActorHandle) -> Result<(), Box<dyn Error>> {
+        let mut states = handle.subscribe_state();
+        // Wake the owner so it notices the clock the test just moved.
+        let _ = handle.snapshot().await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while states.borrow_and_update().state.is_playing {
+                states.changed().await?;
+            }
+            Ok::<(), tokio::sync::watch::error::RecvError>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    async fn still_playing(handle: &super::PlaybackActorHandle) -> Result<bool, Box<dyn Error>> {
+        let _ = handle.snapshot().await?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        Ok(handle.snapshot().await?.state.is_playing)
+    }
+
+    #[tokio::test]
+    async fn local_listeners_keep_playback_alive_and_deselecting_pauses_at_once()
+    -> Result<(), Box<dyn Error>> {
+        let clock = TestClock::default();
+        let config = PlaybackActorConfig {
+            output_loss_grace: Duration::from_millis(100),
+            polling_output_window: Duration::from_millis(50),
+            ..test_config()
+        };
+        let spawned = start_playback_actor(
+            Arc::new(FakeStore::default()),
+            clock.clone(),
+            FirstRandom,
+            config,
+            CatalogSnapshot::default(),
+        )
+        .await?;
+        let handle = &spawned.handle;
+        let play = || {
+            handle.execute(ResolvedPlaybackCommand::direct(
+                PlaybackCommand::SetPlaying(true),
+            ))
+        };
+        let deselect = || {
+            handle.execute(ResolvedPlaybackCommand::direct(
+                PlaybackCommand::SetActiveOutputs(Vec::new()),
+            ))
+        };
+
+        // A device playing by its own switch is a listener: neither the
+        // grace period nor switching the last output off pauses the room.
+        let table = handle.open_connection().await?;
+        handle
+            .register_connection(
+                table,
+                ClientRegistration {
+                    local_output: true,
+                    ..registration("table", false)
+                },
+            )
+            .await?;
+        let phone = handle.open_connection().await?;
+        handle
+            .register_connection(phone, registration("phone", true))
+            .await?;
+        play().await?;
+        deselect().await?;
+        clock.set(150);
+        assert!(still_playing(handle).await?);
+
+        // Once it leaves, nobody is listening.
+        handle.disconnect(table).await?;
+        clock.set(400);
+        wait_until_paused(handle).await?;
+
+        // A polling output counts only while it keeps polling.
+        play().await?;
+        clock.set(480);
+        let _ = handle.snapshot_for_polling_output().await?;
+        clock.set(510);
+        assert!(still_playing(handle).await?);
+        clock.set(700);
+        wait_until_paused(handle).await?;
+
+        // With no listener, switching the last output off pauses at once.
+        handle
+            .execute(ResolvedPlaybackCommand::direct(
+                PlaybackCommand::SetActiveOutputs(vec!["phone".to_owned()]),
+            ))
+            .await?;
+        play().await?;
+        deselect().await?;
+        let deselected = handle.snapshot().await?.state;
+        assert!(!deselected.is_playing);
+        assert!(deselected.active_output_device_ids.is_empty());
 
         spawned.handle.shutdown();
         spawned.task.await??;

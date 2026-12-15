@@ -195,6 +195,7 @@
     {
       "canonical": {
         "client_id": "ref-controller",
+        "local_output": false,
         "name": "Reference controller",
         "protocol_version": 2,
         "type": "register"
@@ -203,6 +204,23 @@
       "input": {
         "client_id": "ref-controller",
         "name": "Reference controller",
+        "protocol_version": 2,
+        "type": "register"
+      }
+    },
+    {
+      "canonical": {
+        "client_id": "ref-output",
+        "local_output": true,
+        "name": "Reference output",
+        "protocol_version": 2,
+        "type": "register"
+      },
+      "id": "register-local-output",
+      "input": {
+        "client_id": "ref-output",
+        "local_output": true,
+        "name": "Reference output",
         "protocol_version": 2,
         "type": "register"
       }
@@ -269,11 +287,25 @@
     {
       "canonical": {
         "position_ms": 12345,
+        "track_id": null,
         "type": "position_report"
       },
       "id": "position-report",
       "input": {
         "position_ms": 12345,
+        "type": "position_report"
+      }
+    },
+    {
+      "canonical": {
+        "position_ms": 12345,
+        "track_id": 7,
+        "type": "position_report"
+      },
+      "id": "position-report-with-track",
+      "input": {
+        "position_ms": 12345,
+        "track_id": 7,
         "type": "position_report"
       }
     },

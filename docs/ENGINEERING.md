@@ -124,9 +124,19 @@ is selected using [the validation matrix](VALIDATION.md).
 - Disconnect cleanup must not silence another tab using the same stable client
   ID. Stale IDs are tolerated only as documented by the state machine.
 - The WebSocket edge pings every socket and drops one that stays silent, so a
-  powered-off device does not linger as a connected output. When a disconnect
-  removes the last active output, the playback owner pauses after a grace
-  period unless an output returns; deliberately deselecting outputs does not.
+  powered-off device does not linger as a connected output.
+- Playback does not run unheard. The playback owner pauses after a grace period
+  with no active output, so a reconnecting output still resumes, and at once
+  when the last output is switched off. A device that plays by its own switch
+  (`local_output` registration, or a polling client) counts as a listener and
+  holds both off.
+- A signed-in browser that was a speaker when its socket dropped asks for the
+  role back on reconnect, unless a one-output room has moved to another
+  speaker. A fresh page load restores nothing.
+- `is_playing` belongs to the ambient lane. An interrupt neither needs nor sets
+  it, so paused music stays paused after a stinger.
+- A position report names its track; one for a track the lane has left is
+  dropped rather than applied to the next track.
 
 ## Modes, authoring, and effects
 

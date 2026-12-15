@@ -123,12 +123,15 @@ class WsClient {
    *  current device name. Idempotent on the server — re-binds the stable
    *  identity to this connection. */
   sendRegister(): void {
-    const { deviceName, clientId } = useUiStore.getState();
+    const { deviceName, clientId, forceLocalPlayback } = useUiStore.getState();
     this.send({
       type: "register",
       name: deviceName ?? defaultDeviceName(),
       client_id: clientId,
       protocol_version: 2,
+      // The guest speaker toggle plays without being an active output; tell
+      // the server so it knows someone is still listening.
+      local_output: forceLocalPlayback,
     });
   }
 

@@ -332,10 +332,14 @@ async fn sync_state(
         .playback
         .as_ref()
         .ok_or_else(ApiError::service_unavailable)?;
-    let publication = playback
-        .snapshot()
-        .await
-        .map_err(|_| ApiError::service_unavailable())?;
+    // A poll that names its device comes from a polling output, which plays
+    // without ever registering; tell the playback owner it is listening.
+    let publication = if query.client_id.is_some() {
+        playback.snapshot_for_polling_output().await
+    } else {
+        playback.snapshot().await
+    }
+    .map_err(|_| ApiError::service_unavailable())?;
     let canonical = canonical_state(&publication).map_err(|error| {
         ApiError::internal_from("canonical playback state could not be encoded", &error)
     })?;
