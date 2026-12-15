@@ -102,6 +102,11 @@ is set) — without it a half-open connection (server power-loss, Wi-Fi drop
 with no TCP FIN) blocks in recv forever and the client silently stops
 following state. Reconnect on close and repeat from step 2.
 
+The server also pings every socket about every 10 s and closes one from which
+it has received nothing (no message, ping or pong) for 25 s, so a device that
+lost power or network leaves `connected_devices` and the active outputs. WS
+libraries answer pings on their own as long as you keep reading the socket.
+
 ## The fields you actually need
 
 `PlayerState` is large; an output only cares about a handful (see
@@ -206,7 +211,9 @@ A guest **cannot** mutate server state; a mutating action is answered with
 For an output, following without driving is exactly right. The narrow consequences:
 
 - **Identity and default-on survive reconnects; live membership does not.** The server removes a
-  disconnected socket from `active_output_device_ids`. On reconnect, a remembered **output by
+  disconnected socket from `active_output_device_ids`. If that leaves playback without any
+  output for 30 s, the server pauses it (`is_playing: false`); an output that returns sooner
+  finds it still playing. On reconnect, a remembered **output by
   default** device is auto-activated (unless the active mode plays through one output and
   another is already on); any other connected device can be enabled from the Console.
   An appliance may instead keep a local on/off (the reference client's default) and ignore live

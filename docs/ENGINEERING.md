@@ -123,6 +123,10 @@ is selected using [the validation matrix](VALIDATION.md).
   validates position reports against active membership.
 - Disconnect cleanup must not silence another tab using the same stable client
   ID. Stale IDs are tolerated only as documented by the state machine.
+- The WebSocket edge pings every socket and drops one that stays silent, so a
+  powered-off device does not linger as a connected output. When a disconnect
+  removes the last active output, the playback owner pauses after a grace
+  period unless an output returns; deliberately deselecting outputs does not.
 
 ## Modes, authoring, and effects
 

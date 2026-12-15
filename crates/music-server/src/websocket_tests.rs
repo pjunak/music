@@ -313,6 +313,60 @@ async fn runtime_shutdown_closes_an_open_websocket_without_client_cooperation()
 }
 
 #[tokio::test]
+async fn silent_output_is_dropped_and_leaves_the_active_outputs() -> Result<(), Box<dyn Error>> {
+    let directory = tempdir()?;
+    let token = "heartbeat-test-session-token";
+    seed_session(directory.path(), token).await?;
+    seed_remembered_output(directory.path(), "tv", "TV").await?;
+    let runtime = AppRuntime::start(runtime_config(directory.path())?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(runtime.run(listener, async move {
+        let _ = shutdown_rx.await;
+        Ok(())
+    }));
+    let cookie = format!("music_session={token}");
+    let mut remote = connect_with_cookie(address, &cookie).await?;
+
+    // The TV registers and is then never polled again, like a device that
+    // lost power: it answers no ping and sends no close frame.
+    let mut tv = connect_with_cookie(address, &cookie).await?;
+    tv.send(TungsteniteMessage::Text(
+        serde_json::json!({
+            "type":"register", "name":"TV", "client_id":"tv", "protocol_version":2
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+
+    let mut saw_active = false;
+    let dropped = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (ServerMessage::StateSnapshot { state, .. }
+            | ServerMessage::StateChanged { state }) = next_protocol_message(&mut remote).await?
+            else {
+                continue;
+            };
+            if state.active_output_device_ids == ["tv"] {
+                saw_active = true;
+            } else if saw_active {
+                return Ok::<_, Box<dyn Error>>(state);
+            }
+        }
+    })
+    .await??;
+    assert!(dropped.active_output_device_ids.is_empty());
+    assert!(dropped.connected_devices.is_empty());
+
+    drop(tv);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+#[tokio::test]
 async fn authenticated_socket_controls_playback_uses_remembered_defaults_and_downgrades()
 -> Result<(), Box<dyn Error>> {
     let directory = tempdir()?;

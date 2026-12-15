@@ -26,6 +26,7 @@ const MAX_CLIENT_ID_LENGTH: usize = 64;
 const MAX_CLIENT_NAME_LENGTH: usize = 128;
 const DEFAULT_TRACK_END_GRACE: Duration = Duration::from_millis(750);
 const DEFAULT_INTERRUPT_UNKNOWN_DURATION: Duration = Duration::from_secs(300);
+const DEFAULT_OUTPUT_LOSS_GRACE: Duration = Duration::from_secs(30);
 const MAX_EFFECT_SLEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
@@ -132,6 +133,9 @@ pub struct PlaybackActorConfig {
     pub position_flush_interval: Duration,
     pub track_end_grace: Duration,
     pub interrupt_unknown_duration: Duration,
+    /// How long playback keeps running after its last output disconnects, so
+    /// a reconnecting output resumes instead of finding the room paused.
+    pub output_loss_grace: Duration,
 }
 
 impl Default for PlaybackActorConfig {
@@ -143,6 +147,7 @@ impl Default for PlaybackActorConfig {
             position_flush_interval: Duration::from_secs(5),
             track_end_grace: DEFAULT_TRACK_END_GRACE,
             interrupt_unknown_duration: DEFAULT_INTERRUPT_UNKNOWN_DURATION,
+            output_loss_grace: DEFAULT_OUTPUT_LOSS_GRACE,
         }
     }
 }
@@ -496,6 +501,8 @@ struct PlaybackActor<S, C, R> {
     storage_revision: i64,
     dirty_position: bool,
     loop_deadlines_ms: BTreeMap<String, u64>,
+    /// Set when a disconnect leaves playback without any output.
+    output_loss_deadline_ms: Option<u64>,
     catalog: CatalogSnapshot,
     connections: BTreeMap<ConnectionId, ConnectionRecord>,
     next_connection_id: u64,
@@ -569,6 +576,7 @@ where
         storage_revision,
         dirty_position: false,
         loop_deadlines_ms,
+        output_loss_deadline_ms: None,
         catalog,
         connections: BTreeMap::new(),
         next_connection_id: 1,
@@ -593,6 +601,9 @@ where
         flush.tick().await;
 
         loop {
+            if !self.playing_without_output() {
+                self.output_loss_deadline_ms = None;
+            }
             let effect_delay = self.next_effect_delay()?;
             tokio::select! {
                 _ = self.cancellation.cancelled() => break,
@@ -616,12 +627,18 @@ where
             .values()
             .map(|deadline| i128::from(*deadline) - i128::from(sample.monotonic_ms))
             .min();
-        Ok(match (track_remaining, loop_remaining) {
-            (Some(track), Some(looping)) => Some(effect_delay(track.min(looping))),
-            (Some(track), None) => Some(effect_delay(track)),
-            (None, Some(looping)) => Some(effect_delay(looping)),
-            (None, None) => None,
-        })
+        let output_loss_remaining = self
+            .output_loss_deadline_ms
+            .map(|deadline| i128::from(deadline) - i128::from(sample.monotonic_ms));
+        Ok([track_remaining, loop_remaining, output_loss_remaining]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(effect_delay))
+    }
+
+    fn playing_without_output(&self) -> bool {
+        self.state.is_playing && self.state.active_output_device_ids.is_empty()
     }
 
     fn track_effect_plan(&self, sample: ClockSample) -> Option<TrackEffectPlan> {
@@ -710,6 +727,19 @@ where
                     volume: looping_sfx.volume,
                 }],
             );
+        }
+
+        if self
+            .output_loss_deadline_ms
+            .is_some_and(|deadline| deadline <= sample.monotonic_ms)
+        {
+            self.output_loss_deadline_ms = None;
+            if self.playing_without_output() {
+                self.execute(ResolvedPlaybackCommand::direct(
+                    PlaybackCommand::SetPlaying(false),
+                ))
+                .await?;
+            }
         }
 
         let Some(plan) = self
@@ -1116,15 +1146,27 @@ where
             durable_changed = reduction.changed;
             candidate_state = reduction.next_state;
         }
+        let lost_last_output = durable_changed
+            && candidate_state.is_playing
+            && candidate_state.active_output_device_ids.is_empty();
         let presence_changed = before_projection != connected_clients(&candidate_connections);
-        self.commit_external_change(
-            candidate_state,
-            candidate_connections,
-            durable_changed,
-            presence_changed,
-            sample,
-        )
-        .await
+        let result = self
+            .commit_external_change(
+                candidate_state,
+                candidate_connections,
+                durable_changed,
+                presence_changed,
+                sample,
+            )
+            .await?;
+        if lost_last_output {
+            self.output_loss_deadline_ms = Some(
+                sample
+                    .monotonic_ms
+                    .saturating_add(duration_ms(self.config.output_loss_grace)),
+            );
+        }
+        Ok(result)
     }
 
     fn refresh_client_metadata(
@@ -2283,6 +2325,67 @@ mod tests {
                 .active_output_device_ids
                 .is_empty()
         );
+        spawned.handle.shutdown();
+        spawned.task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn losing_the_last_output_pauses_after_the_grace_unless_one_returns()
+    -> Result<(), Box<dyn Error>> {
+        let clock = TestClock::default();
+        let config = PlaybackActorConfig {
+            output_loss_grace: Duration::from_millis(100),
+            ..test_config()
+        };
+        let spawned = start_playback_actor(
+            Arc::new(FakeStore::default()),
+            clock.clone(),
+            FirstRandom,
+            config,
+            CatalogSnapshot::default(),
+        )
+        .await?;
+        let handle = &spawned.handle;
+        handle
+            .execute(ResolvedPlaybackCommand::direct(
+                PlaybackCommand::SetPlaying(true),
+            ))
+            .await?;
+
+        // A reconnect inside the grace keeps playing.
+        let tv = handle.open_connection().await?;
+        handle
+            .register_connection(tv, registration("tv", true))
+            .await?;
+        handle.disconnect(tv).await?;
+        let tv = handle.open_connection().await?;
+        handle
+            .register_connection(tv, registration("tv", true))
+            .await?;
+        clock.set(150);
+        let resumed = handle.snapshot().await?;
+        assert!(resumed.state.is_playing);
+        assert_eq!(resumed.state.active_output_device_ids, ["tv"]);
+
+        // A remote that is not an output does not keep playback alive.
+        let phone = handle.open_connection().await?;
+        handle
+            .register_connection(phone, registration("phone", false))
+            .await?;
+        handle.disconnect(tv).await?;
+        assert!(handle.snapshot().await?.state.is_playing);
+        let mut states = handle.subscribe_state();
+        clock.set(250);
+        let _ = handle.snapshot().await?;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while states.borrow_and_update().state.is_playing {
+                states.changed().await?;
+            }
+            Ok::<(), tokio::sync::watch::error::RecvError>(())
+        })
+        .await??;
+
         spawned.handle.shutdown();
         spawned.task.await??;
         Ok(())

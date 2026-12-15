@@ -38,6 +38,16 @@ const WRITER_COMMAND_CAPACITY: usize = 16;
 const SESSION_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(test)]
 const SESSION_RECHECK_INTERVAL: Duration = Duration::from_millis(50);
+// A device that is switched off or drops off the network sends no close
+// frame, so the server pings every socket and drops one that stays silent.
+#[cfg(not(test))]
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
+#[cfg(not(test))]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(test)]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
 struct SessionProjection {
@@ -51,6 +61,7 @@ enum WriterCommand {
         detail: String,
         code: Option<ErrorCode>,
     },
+    Ping,
     Pong(axum::body::Bytes),
 }
 
@@ -264,9 +275,23 @@ async fn websocket_session(
 async fn reader_loop(mut stream: SplitStream<WebSocket>, mut context: ReaderContext) {
     let mut session_recheck = tokio::time::interval(SESSION_RECHECK_INTERVAL);
     session_recheck.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_received = Instant::now();
     loop {
         let message = tokio::select! {
             () = context.cancellation.cancelled() => break,
+            _ = heartbeat.tick() => {
+                if last_received.elapsed() >= IDLE_TIMEOUT {
+                    tracing::info!(
+                        connection_id = context.connection_id.get(),
+                        "dropping silent WebSocket client"
+                    );
+                    break;
+                }
+                queue_writer(&context.writer, WriterCommand::Ping, &context.cancellation).await;
+                continue;
+            }
             _ = session_recheck.tick(), if context.authorization.authenticated() => {
                 refresh_session_projection(&mut context).await;
                 continue;
@@ -280,6 +305,7 @@ async fn reader_loop(mut stream: SplitStream<WebSocket>, mut context: ReaderCont
             Ok(message) => message,
             Err(_) => break,
         };
+        last_received = Instant::now();
         match message {
             Message::Text(text) => {
                 if let Ok(action) = serde_json::from_str::<ClientAction>(&text) {
@@ -801,6 +827,9 @@ async fn writer_loop(
                 match command {
                     WriterCommand::Error { detail, code } => {
                         send_server_message(&mut sink, &ServerMessage::Error { detail, code }).await?;
+                    }
+                    WriterCommand::Ping => {
+                        send_raw(&mut sink, Message::Ping(axum::body::Bytes::new())).await?;
                     }
                     WriterCommand::Pong(bytes) => send_raw(&mut sink, Message::Pong(bytes)).await?,
                 }
