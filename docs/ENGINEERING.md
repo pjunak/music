@@ -127,7 +127,10 @@ is selected using [the validation matrix](VALIDATION.md).
 - Per-device volume is the only volume model; there is no master volume. Do
   not let presets override device volume.
 - Output clients apply their own level to all audio, including SFX. The server
-  validates position reports against active membership.
+  validates position reports against active membership. An explicit volume
+  change creates an override. Registration alone uses the default. Automatic
+  end and position events carry the occurrence's position epoch. See the
+  [client protocol](../clients/README.md) for v2 compatibility and guest behavior.
 - Disconnect cleanup must not silence another tab using the same stable client
   ID. Stale IDs are tolerated only as documented by the state machine.
 - The WebSocket edge pings every socket and drops one that stays silent, so a

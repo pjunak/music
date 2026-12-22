@@ -115,15 +115,15 @@ impl OutputRuntime {
 
     /// The playing track and the player's position in it, when this output
     /// may report its position.
-    pub async fn position_report(&self) -> Result<Option<(i64, i64)>, MpvError> {
-        let Some(track_id) = self.reconciler.lock().await.position_report_track() else {
+    pub async fn position_report(&self) -> Result<Option<(i64, i64, i64)>, MpvError> {
+        let Some((track_id, epoch)) = self.reconciler.lock().await.position_report_track() else {
             return Ok(None);
         };
         Ok(self
             .player
             .time_position_seconds()
             .await?
-            .map(|seconds| (track_id, seconds_to_millis(seconds))))
+            .map(|seconds| (track_id, epoch, seconds_to_millis(seconds))))
     }
 
     pub async fn local_output(&self) -> bool {

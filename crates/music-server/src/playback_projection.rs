@@ -139,6 +139,7 @@ pub fn guest_state(
         .map(|client_id| vec![client_id.to_owned()])
         .unwrap_or_default();
     state.connected_devices.clear();
+    state.last_position_report = None;
     state
         .device_volumes
         .retain(|device_id, _| own_client_id.is_some_and(|client_id| client_id == device_id));
@@ -187,6 +188,11 @@ mod tests {
     fn guest_projection_reveals_only_its_own_output_capability() -> Result<(), Box<dyn Error>> {
         let publication = PlaybackPublication {
             state: Arc::new(PlaybackState {
+                last_position_report: Some(music_domain::PositionReport {
+                    device_id: "other".into(),
+                    position_ms: 12,
+                    reported_at_unix_seconds: 1.0,
+                }),
                 active_output_device_ids: vec!["mine".to_owned(), "other".to_owned()],
                 device_volumes: [
                     ("mine".to_owned(), UnitInterval::new(0.5)?),
@@ -217,6 +223,7 @@ mod tests {
         assert_eq!(state.device_volumes.len(), 1);
         assert_eq!(state.device_volumes["mine"], 0.5);
         assert!(state.connected_devices.is_empty());
+        assert!(state.last_position_report.is_none());
         Ok(())
     }
 }

@@ -4,6 +4,10 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { presetsApi } from "@/core/api";
 import type * as ApiModule from "@/core/api";
 import { AudioEngine } from "@/core/audioEngine";
+import { useAuthStore } from "@/core/auth";
+import { playbackEngine } from "@/core/playbackEngine";
+import type * as PlaybackModule from "@/core/playbackEngine";
+import { wsClient } from "@/core/ws";
 import { usePlayerStore } from "@/core/playerStore";
 import type { PlayerState, PresetManifest } from "@/core/types";
 
@@ -84,4 +88,94 @@ describe("AudioEngine preset cache", () => {
     act(() => usePlayerStore.setState({ state: playerState(2) }));
     await waitFor(() => expect(presetsApi.list).toHaveBeenCalledTimes(2));
   });
+});
+
+it("keeps local guest audio quiet on the wire and qualifies active output actions", () => {
+  const send = vi.spyOn(wsClient, "send").mockReturnValue(true);
+  render(<AudioEngine />);
+  const handlers = vi.mocked(playbackEngine.setHandlers).mock.lastCall?.[0];
+  if (!handlers) throw new Error("Missing audio callbacks");
+  function fire() {
+    handlers?.onPositionReport(321, 7, 42);
+    handlers?.onSkipNext(7, 42);
+    handlers?.onInterruptSkipNext(7, 42);
+  }
+  act(() => {
+    useAuthStore.setState({ status: "anonymous" });
+    usePlayerStore.setState({ myDeviceId: "tv", state: playerState(1) });
+  });
+  fire();
+  expect(send).not.toHaveBeenCalled();
+  act(() => usePlayerStore.setState({ state: { ...playerState(2), active_output_device_ids: ["tv"] } }));
+  fire();
+  expect(send).toHaveBeenCalledExactlyOnceWith({ type: "position_report", position_ms: 321, track_id: 7, position_epoch: 42 });
+  act(() => useAuthStore.setState({ status: "authenticated" }));
+  send.mockClear();
+  fire();
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(send).toHaveBeenCalledWith({ type: "ambient_skip_next", from_track_id: 7, position_epoch: 42 });
+  expect(send).toHaveBeenCalledWith({ type: "interrupt_skip_next", from_track_id: 7, position_epoch: 42 });
+  act(() => usePlayerStore.setState({ state: playerState(3) }));
+  send.mockClear();
+  fire();
+  expect(send).not.toHaveBeenCalled();
+  send.mockRestore();
+});
+
+it("discards a delayed end on a reused element and schedules audio without frames", async () => {
+  const { PlaybackEngine } = await vi.importActual<typeof PlaybackModule>("./playbackEngine");
+  const engine = new PlaybackEngine();
+  const ramps = vi.fn();
+  const frame = vi.fn();
+  class AudioGraph {
+    state = "running";
+    currentTime = 20;
+    addEventListener = vi.fn();
+    createMediaElementSource() { return { connect: vi.fn() }; }
+    createGain() {
+      return {
+        context: this, connect: vi.fn(), disconnect: vi.fn(),
+        gain: { value: 1, setValueAtTime: vi.fn(), cancelScheduledValues: vi.fn(), linearRampToValueAtTime: ramps },
+      };
+    }
+  }
+  vi.stubGlobal("AudioContext", AudioGraph);
+  vi.stubGlobal("requestAnimationFrame", frame);
+  try {
+    const media = () => {
+      const audio = new Audio();
+      audio.pause = vi.fn();
+      audio.load = vi.fn();
+      audio.play = vi.fn().mockResolvedValue(undefined);
+      return audio;
+    };
+    const first = media();
+    const ended = vi.fn();
+    const report = vi.fn();
+    engine.setAmbientElements(first, media());
+    engine.setInterruptElement(media());
+    engine.setHandlers({ onSkipNext: ended, onPositionReport: report, onInterruptSkipNext: vi.fn() });
+    const state = playerState(0);
+    engine.applyState(state, true);
+    const stale = first.onended;
+    engine.applyState({ ...state, position_epoch: 1 }, true);
+    first.currentTime = 3;
+    engine.flushPositionReport();
+    expect(report).toHaveBeenCalledWith(3000, 1, 1);
+    Object.defineProperty(first, "ended", { value: true });
+    stale?.call(first, new Event("ended"));
+    expect(ended).not.toHaveBeenCalled();
+    first.dispatchEvent(new Event("ended"));
+    expect(ended).toHaveBeenCalledExactlyOnceWith(1, 1);
+    engine.applyState({
+      ...state, position_epoch: 2, crossfade_ms: 500,
+      ambient: { ...state.ambient, current_track_id: 2 },
+    }, true);
+    expect(ramps).toHaveBeenCalledWith(0, 20.5);
+    expect(ramps).toHaveBeenCalledWith(1, 20.5);
+    expect(frame).not.toHaveBeenCalled();
+  } finally {
+    engine.destroy();
+    vi.unstubAllGlobals();
+  }
 });

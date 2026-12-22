@@ -41,7 +41,7 @@ interface AmbientChannel {
   /** MediaElementAudioSourceNode wrapping `el`. Browsers permit only one
    *  per element; we create it once and reuse. */
   source: MediaElementAudioSourceNode;
-  /** Token used to cancel in-flight rAF ramps when superseded. */
+  /** Prevents old fade completions from pausing a reused element. */
   rampToken: number;
   /** Last URL the channel was loaded with. Tracked explicitly because
    *  `el.src` can be normalised by the browser (resolved against the
@@ -221,10 +221,12 @@ export class PlaybackEngine {
    *  than pausing it). Records the target level so the un-duck path
    *  knows whether it has work to do on interrupt-end. */
   private currentDuckTo: number | null = null;
-  /** Cancellation token for the most recently scheduled duck/un-duck rAF
-   *  ramp. Bumped before each new ramp so an in-flight one drops on the
-   *  floor rather than fighting the new target. */
-  private duckRampToken = 0;
+  private occurrence: {
+    el: HTMLAudioElement;
+    trackId: number;
+    epoch: number;
+    interrupt: boolean;
+  } | null = null;
 
   private isMyOutput = false;
 
@@ -233,16 +235,13 @@ export class PlaybackEngine {
 
   private reportTimer: number | null = null;
 
-  /** Queue-advance request. `fromTrackId` is the track whose end was
-   *  observed — the server drops the action if the lane already moved on, so
-   *  duplicate advances (second output, stall backstop, server advancer)
-   *  are harmless. */
-  private onSkipNext: ((fromTrackId: number | null) => void) | null = null;
-  private onInterruptSkipNext: ((fromTrackId: number | null) => void) | null = null;
+  /** Automatic actions belong to the media occurrence that triggered them. */
+  private onSkipNext: ((fromTrackId: number, epoch: number) => void) | null = null;
+  private onInterruptSkipNext: ((fromTrackId: number, epoch: number) => void) | null = null;
   /** Reports the element position upstream, tagged with the track it belongs
    *  to so the server can drop a report that crossed a track change.
    *  Best-effort: the server clock ticks on its own, reports only correct drift. */
-  private onPositionReport: ((ms: number, trackId: number | null) => void) | null = null;
+  private onPositionReport: ((ms: number, trackId: number, epoch: number) => void) | null = null;
 
   // ----- wiring -------------------------------------------------------
 
@@ -256,13 +255,8 @@ export class PlaybackEngine {
     // Idempotent re-entry. React StrictMode (dev) double-invokes the mounting
     // effect with the SAME <audio> elements; `createMediaElementSource` throws
     // if called twice on one element ("already connected"). Reuse the existing
-    // source nodes and just re-attach the "ended" listeners destroy() detached
-    // (addEventListener dedupes the stable bound ref). In production this method
-    // runs once (ambientA is null here), so the guard is inert and the live
-    // audio graph is built exactly as before.
+    // source nodes. applyState binds the current media occurrence.
     if (this.ambientA?.el === a && this.ambientB?.el === b) {
-      a.addEventListener("ended", this.handleAmbientEnded);
-      b.addEventListener("ended", this.handleAmbientEnded);
       return;
     }
     // Browsers ignore `audio.volume` once a MediaElementAudioSourceNode is
@@ -284,8 +278,6 @@ export class PlaybackEngine {
     }
     this.ambientA = { el: a, gainNode: gainA, source: sourceA, rampToken: 0, loadedUrl: null };
     this.ambientB = { el: b, gainNode: gainB, source: sourceB, rampToken: 0, loadedUrl: null };
-    a.addEventListener("ended", this.handleAmbientEnded);
-    b.addEventListener("ended", this.handleAmbientEnded);
     attachErrorLogger("ambientA", a);
     attachErrorLogger("ambientB", b);
   }
@@ -295,7 +287,6 @@ export class PlaybackEngine {
     if (ctx === null) return;
     // Idempotent re-entry — see setAmbientElements. Inert in production.
     if (this.interrupt?.el === el) {
-      el.addEventListener("ended", this.handleInterruptEnded);
       return;
     }
     el.volume = 1;
@@ -307,14 +298,13 @@ export class PlaybackEngine {
       gainNode.connect(this.interruptMaster);
     }
     this.interrupt = { el, gainNode, source, rampToken: 0, loadedUrl: null };
-    el.addEventListener("ended", this.handleInterruptEnded);
     attachErrorLogger("interrupt", el);
   }
 
   setHandlers(handlers: {
-    onSkipNext: (fromTrackId: number | null) => void;
-    onInterruptSkipNext: (fromTrackId: number | null) => void;
-    onPositionReport: (ms: number, trackId: number | null) => void;
+    onSkipNext: (fromTrackId: number, epoch: number) => void;
+    onInterruptSkipNext: (fromTrackId: number, epoch: number) => void;
+    onPositionReport: (ms: number, trackId: number, epoch: number) => void;
   }): void {
     this.onSkipNext = handlers.onSkipNext;
     this.onInterruptSkipNext = handlers.onInterruptSkipNext;
@@ -324,9 +314,7 @@ export class PlaybackEngine {
   destroy(): void {
     if (this.reportTimer !== null) window.clearInterval(this.reportTimer);
     this.reportTimer = null;
-    if (this.ambientA) this.ambientA.el.removeEventListener("ended", this.handleAmbientEnded);
-    if (this.ambientB) this.ambientB.el.removeEventListener("ended", this.handleAmbientEnded);
-    if (this.interrupt) this.interrupt.el.removeEventListener("ended", this.handleInterruptEnded);
+    this.clearOccurrence();
     this.disposeEffects();
     // The engine survives destroy() under StrictMode (mount → destroy →
     // remount reuses this instance and its AudioContext). Restore the
@@ -497,6 +485,10 @@ export class PlaybackEngine {
     const epoch = state.position_epoch;
     const prevEpoch = this.lastEpoch;
     this.lastEpoch = epoch;
+    if (prevEpoch !== epoch) {
+      this.lastAdvanceAt = -Infinity;
+      this.endStallTime = -1;
+    }
 
     if (state.interrupt) {
       this.lastInterruptFadeOut = state.interrupt.fade_out_ms ?? 0;
@@ -575,12 +567,9 @@ export class PlaybackEngine {
     // start offsets, loop restarts and interrupt ends (which do) land
     // everywhere at once.
     if (newInterruptId !== null && newInterruptId === prevInterruptId && state.interrupt) {
-      this.applyEpochSeek(
-        this.interrupt?.el ?? null,
-        prevEpoch,
-        epoch,
-        state.interrupt.position_ms,
-      );
+      const el = this.interrupt?.el;
+      this.applyEpochSeek(el ?? null, prevEpoch, epoch, state.interrupt.position_ms);
+      if (prevEpoch !== epoch && el?.paused && !el.ended) this.safePlay("interrupt (restart)", el);
     } else if (
       newInterruptId === null &&
       newAmbientId !== null &&
@@ -595,7 +584,7 @@ export class PlaybackEngine {
           // reconnect). Re-fire the advance: it's idempotent server-side, so
           // a duplicate is harmless. NEVER call play() on an ended element
           // here — that would audibly restart the song from the top.
-          this.fireAmbientAdvance();
+          if (prevEpoch === epoch) this.fireAmbientAdvance();
         } else if (ch.el.paused) {
           // Playing per the server, paused locally, and not ended: a loop
           // restart (the epoch seek above just rewound us) or a resume this
@@ -605,6 +594,22 @@ export class PlaybackEngine {
       }
     }
 
+    const trackId = newInterruptId ?? newAmbientId;
+    const channel = newInterruptId !== null ? this.interrupt : this.currentChannel();
+    if (trackId === null || !channel) {
+      this.clearOccurrence();
+    } else if (this.occurrence?.epoch !== epoch || this.occurrence.el !== channel.el ||
+               this.occurrence.trackId !== trackId) {
+      this.clearOccurrence();
+      const occurrence = { el: channel.el, epoch, trackId, interrupt: newInterruptId !== null };
+      this.occurrence = occurrence;
+      channel.el.onended = () => {
+        // A queued DOM event can also arrive on an element just reused for a seek.
+        if (this.occurrence !== occurrence || !channel.el.ended || channel.el.seeking) return;
+        if (occurrence.interrupt) this.onInterruptSkipNext?.(trackId, epoch);
+        else if (this.lastIsPlaying) this.fireAmbientAdvance();
+      };
+    }
     this.lastIsPlaying = newIsPlaying;
     this.scheduleReports();
   }
@@ -646,23 +651,25 @@ export class PlaybackEngine {
   }
 
   private rampDuck(toLevel: number, ms: number): void {
-    if (this.ambientDuck === null) return;
-    const node = this.ambientDuck;
-    this.duckRampToken += 1;
-    const myToken = this.duckRampToken;
-    const from = node.gain.value;
-    if (ms <= 0) {
-      node.gain.value = toLevel;
-      return;
+    if (!this.ambientDuck) return;
+    this.scheduleGain(this.ambientDuck, this.ambientDuck.gain.value, toLevel, ms);
+  }
+
+  // The audio clock runs independently of painting a visible tab. Use short
+  // linear segments for the equal-power curve so a new ramp can interrupt it.
+  private scheduleGain(node: GainNode, from: number, to: number, ms: number, equalPower = false): void {
+    const gain = node.gain;
+    const now = node.context.currentTime;
+    gain.cancelScheduledValues(now);
+    gain.setValueAtTime(clamp01(ms > 0 ? from : to), now);
+    if (ms <= 0) return;
+    const steps = equalPower ? 32 : 1;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const angle = t * Math.PI / 2;
+      const weight = equalPower ? (from > to ? 1 - Math.cos(angle) : Math.sin(angle)) : t;
+      gain.linearRampToValueAtTime(clamp01(from + (to - from) * weight), now + t * ms / 1000);
     }
-    const start = performance.now();
-    const tick = (now: number) => {
-      if (myToken !== this.duckRampToken) return;
-      const t = Math.min(1, (now - start) / ms);
-      node.gain.value = from + (toLevel - from) * t;
-      if (t < 1) window.requestAnimationFrame(tick);
-    };
-    window.requestAnimationFrame(tick);
   }
 
   /** Surrender the active-output role: pause every channel and tear the
@@ -682,18 +689,23 @@ export class PlaybackEngine {
     ch.loadedUrl = null;
   }
 
+  private clearOccurrence(): void {
+    if (this.occurrence) this.occurrence.el.onended = null;
+    this.occurrence = null;
+  }
+
   private releaseOutput(): void {
+    this.clearOccurrence();
     this.pauseAmbient();
     if (this.ambientA) this.unloadElement(this.ambientA);
     if (this.ambientB) this.unloadElement(this.ambientB);
     if (this.interrupt) {
       this.unloadElement(this.interrupt);
-      this.interrupt.gainNode.gain.value = 0;
+      this.setGainNow(this.interrupt, 0);
     }
     // Cancel any in-flight duck ramp and reset the duck gain so a
     // subsequent re-claim doesn't start with ambient at 30%.
-    this.duckRampToken += 1;
-    if (this.ambientDuck !== null) this.ambientDuck.gain.value = 1;
+    this.rampDuck(1, 0);
     this.currentDuckTo = null;
     this.lastEpoch = null;
     this.endStallTime = -1;
@@ -817,7 +829,7 @@ export class PlaybackEngine {
 
   private setGainNow(ch: AmbientChannel, value: number): void {
     ch.rampToken += 1;
-    ch.gainNode.gain.value = clamp01(value);
+    this.scheduleGain(ch.gainNode, value, value, 0);
   }
 
   private rampGain(
@@ -829,33 +841,12 @@ export class PlaybackEngine {
   ): void {
     ch.rampToken += 1;
     const myToken = ch.rampToken;
-    ch.gainNode.gain.value = clamp01(from);
-    if (ms <= 0) {
-      ch.gainNode.gain.value = clamp01(to);
-      onDone?.();
-      return;
-    }
-    const start = performance.now();
-    const tick = (now: number) => {
-      if (ch.rampToken !== myToken) return;
-      const t = Math.min(1, (now - start) / ms);
-      const eased = this.ease(t);
-      ch.gainNode.gain.value = clamp01(from + (to - from) * eased);
-      if (t < 1) {
-        window.requestAnimationFrame(tick);
-      } else {
-        onDone?.();
-      }
-    };
-    window.requestAnimationFrame(tick);
-  }
-
-  private ease(t: number): number {
-    if (this.crossfadeType === "cut") return t < 1 ? 0 : 1;
-    if (this.crossfadeType === "equal_power") {
-      return Math.sin((t * Math.PI) / 2);
-    }
-    return t;
+    this.scheduleGain(ch.gainNode, from, to, ms, ch !== this.interrupt && this.crossfadeType === "equal_power");
+    if (!onDone) return;
+    if (ms <= 0) onDone();
+    else window.setTimeout(() => {
+      if (ch.rampToken === myToken) onDone();
+    }, ms);
   }
 
   // ----- interrupt ----------------------------------------------------
@@ -874,57 +865,26 @@ export class PlaybackEngine {
       this.interrupt.el,
       startAtMs > SEEK_APPLY_EPSILON_MS ? startAtMs / 1000 : 0,
     );
-    this.rampInterrupt(0, 1, fadeInMs);
+    this.rampGain(this.interrupt, 0, 1, fadeInMs);
     this.safePlay("interrupt", this.interrupt.el);
   }
 
   private fadeOutInterrupt(ms: number): void {
     if (!this.interrupt) return;
     const from = this.interrupt.gainNode.gain.value;
-    this.rampInterrupt(from, 0, ms, () => this.stopInterrupt());
+    this.rampGain(this.interrupt, from, 0, ms, () => this.stopInterrupt());
   }
 
   private stopInterrupt(): void {
     if (this.interrupt) {
       this.unloadElement(this.interrupt);
-      this.interrupt.gainNode.gain.value = 0;
+      this.setGainNow(this.interrupt, 0);
     }
     if (this.lastIsPlaying) {
       const ch = this.currentChannel();
       if (ch) this.safePlay("ambient", ch.el);
     }
   }
-
-  private rampInterrupt(
-    from: number,
-    to: number,
-    ms: number,
-    onDone?: () => void,
-  ): void {
-    if (!this.interrupt) return;
-    this.interrupt.rampToken += 1;
-    const myToken = this.interrupt.rampToken;
-    const node = this.interrupt.gainNode;
-    node.gain.value = clamp01(from);
-    if (ms <= 0) {
-      node.gain.value = clamp01(to);
-      onDone?.();
-      return;
-    }
-    const start = performance.now();
-    const tick = (now: number) => {
-      if (!this.interrupt || this.interrupt.rampToken !== myToken) return;
-      const t = Math.min(1, (now - start) / ms);
-      node.gain.value = clamp01(from + (to - from) * t);
-      if (t < 1) {
-        window.requestAnimationFrame(tick);
-      } else {
-        onDone?.();
-      }
-    };
-    window.requestAnimationFrame(tick);
-  }
-
 
   /** play() wrapper that ensures the AudioContext is running before
    *  attempting playback, surfaces autoplay errors via toast, and is safe
@@ -974,7 +934,7 @@ export class PlaybackEngine {
   private scheduleReports(): void {
     if (this.reportTimer !== null) return;
     this.reportTimer = window.setInterval(() => {
-      if (!this.isMyOutput || !this.lastIsPlaying) return;
+      if (!this.isMyOutput || (!this.lastIsPlaying && !this.occurrence?.interrupt)) return;
       // Backstop for browsers that don't reliably fire `ended` (older smart
       // TVs / WebViews): if playback has stalled at the tail, advance the
       // queue ourselves rather than waiting for an event that isn't coming.
@@ -987,9 +947,11 @@ export class PlaybackEngine {
 
   private sendPositionReport(): void {
     if (!this.onPositionReport) return;
-    const ms = this.currentPositionMs();
+    const current = this.occurrence;
+    if (!current || current.el.seeking || current.el.ended) return;
+    const ms = current.el.currentTime * 1000;
     if (!Number.isFinite(ms) || ms < 0) return;
-    this.onPositionReport(Math.floor(ms), this.lastInterruptId ?? this.lastAmbientId);
+    this.onPositionReport(Math.floor(ms), current.trackId, current.epoch);
   }
 
   /** Stall backstop. Fires a queue-advance when the current ambient element
@@ -1033,10 +995,12 @@ export class PlaybackEngine {
    *  track's id so the server can drop it if the lane already advanced (a
    *  second output, the server-side advancer). */
   private fireAmbientAdvance(): void {
+    const current = this.occurrence;
+    if (!current || current.interrupt || current.el.seeking) return;
     const now = performance.now();
     if (now - this.lastAdvanceAt < ADVANCE_DEBOUNCE_MS) return;
     this.lastAdvanceAt = now;
-    this.onSkipNext?.(this.lastAmbientId);
+    this.onSkipNext?.(current.trackId, current.epoch);
   }
 
   /** Send one immediate position report for whichever lane is playing, so the
@@ -1049,17 +1013,8 @@ export class PlaybackEngine {
    *  so a stray call (guest, a device that isn't an output, a paused lane) is
    *  a silent no-op rather than a report the server would reject. */
   flushPositionReport(): void {
-    if (!this.isMyOutput || !this.lastIsPlaying) return;
+    if (!this.isMyOutput || (!this.lastIsPlaying && !this.occurrence?.interrupt)) return;
     this.sendPositionReport();
-  }
-
-  private currentPositionMs(): number {
-    if (this.lastInterruptId !== null && this.interrupt) {
-      return this.interrupt.el.currentTime * 1000;
-    }
-    const ch = this.currentChannel();
-    if (!ch) return 0;
-    return ch.el.currentTime * 1000;
   }
 
   // ----- diagnostics -------------------------------------------------
@@ -1136,22 +1091,6 @@ export class PlaybackEngine {
     };
   }
 
-  // ----- DOM event handlers (bound) ----------------------------------
-
-  private handleAmbientEnded = (e: Event): void => {
-    const target = e.currentTarget;
-    const cur = this.currentChannel();
-    if (cur && target === cur.el) {
-      this.fireAmbientAdvance();
-    }
-  };
-
-  private handleInterruptEnded = (): void => {
-    if (this.lastInterruptFadeOut > 0) {
-      this.fadeOutInterrupt(this.lastInterruptFadeOut);
-    }
-    this.onInterruptSkipNext?.(this.lastInterruptId);
-  };
 }
 
 // ----- effect builders -----------------------------------------------

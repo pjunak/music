@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 
 import { presetsApi, sfxApi } from "@/core/api";
 import type { PresetManifest } from "@/core/api";
+import { useAuthStore } from "@/core/auth";
 import { playbackEngine } from "@/core/playbackEngine";
 import { selectIsMyOutput, usePlayerStore } from "@/core/playerStore";
 import { toast } from "@/core/toast";
@@ -34,15 +35,17 @@ export function AudioEngine() {
     playbackEngine.setAmbientElements(ambientARef.current, ambientBRef.current);
     playbackEngine.setInterruptElement(interruptRef.current);
     playbackEngine.setHandlers({
-      // `from_track_id` is the idempotency token: the server drops the skip
-      // if the lane already advanced past that track, so duplicate `ended`
-      // events (multiple outputs, the server-side advancer) are harmless.
-      onSkipNext: (fromTrackId) =>
-        wsClient.send({ type: "ambient_skip_next", from_track_id: fromTrackId }),
-      onInterruptSkipNext: (fromTrackId) =>
-        wsClient.send({ type: "interrupt_skip_next", from_track_id: fromTrackId }),
-      onPositionReport: (ms, trackId) => {
-        wsClient.send({ type: "position_report", position_ms: ms, track_id: trackId });
+      onSkipNext: (fromTrackId, epoch) => {
+        if (useAuthStore.getState().status !== "authenticated" || !selectIsMyOutput(usePlayerStore.getState())) return;
+        wsClient.send({ type: "ambient_skip_next", from_track_id: fromTrackId, position_epoch: epoch });
+      },
+      onInterruptSkipNext: (fromTrackId, epoch) => {
+        if (useAuthStore.getState().status !== "authenticated" || !selectIsMyOutput(usePlayerStore.getState())) return;
+        wsClient.send({ type: "interrupt_skip_next", from_track_id: fromTrackId, position_epoch: epoch });
+      },
+      onPositionReport: (ms, trackId, epoch) => {
+        if (!selectIsMyOutput(usePlayerStore.getState())) return;
+        wsClient.send({ type: "position_report", position_ms: ms, track_id: trackId, position_epoch: epoch });
       },
     });
     return () => {

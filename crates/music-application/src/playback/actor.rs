@@ -63,12 +63,16 @@ pub struct CatalogSnapshot {
 pub struct ResolvedPlaybackCommand {
     pub command: PlaybackCommand,
     pub catalog_generation: Option<CatalogGeneration>,
+    expected_epoch: Option<u64>,
+    guest_reporter: Option<ConnectionId>,
 }
 
 impl ResolvedPlaybackCommand {
     #[must_use]
     pub const fn direct(command: PlaybackCommand) -> Self {
         Self {
+            expected_epoch: None,
+            guest_reporter: None,
             command,
             catalog_generation: None,
         }
@@ -82,7 +86,21 @@ impl ResolvedPlaybackCommand {
         Self {
             command,
             catalog_generation: Some(catalog_generation),
+            expected_epoch: None,
+            guest_reporter: None,
         }
+    }
+
+    #[must_use]
+    pub const fn for_epoch(mut self, epoch: Option<u64>) -> Self {
+        self.expected_epoch = epoch;
+        self
+    }
+
+    #[must_use]
+    pub const fn from_guest(mut self, connection: ConnectionId) -> Self {
+        self.guest_reporter = Some(connection);
+        self
     }
 }
 
@@ -221,6 +239,7 @@ pub enum PlaybackActorError {
         current: CatalogGeneration,
     },
     InvalidCatalogReference,
+    QueueChanged,
     CatalogGenerationRegressed,
     DisconnectedOutput(Vec<String>),
     InactivePositionReporter(String),
@@ -252,6 +271,7 @@ impl Display for PlaybackActorError {
                 formatter,
                 "command resolved at stale catalog generation {resolved:?}; current is {current:?}"
             ),
+            Self::QueueChanged => formatter.write_str("queue changed during edit"),
             Self::InvalidCatalogReference => {
                 formatter.write_str("command references a missing catalog resource")
             }
@@ -291,7 +311,10 @@ impl Error for PlaybackActorError {
 
 impl From<PlaybackError> for PlaybackActorError {
     fn from(error: PlaybackError) -> Self {
-        Self::Domain(error)
+        match error {
+            PlaybackError::QueueChanged => Self::QueueChanged,
+            _ => Self::Domain(error),
+        }
     }
 }
 
@@ -347,9 +370,11 @@ impl PlaybackActorHandle {
     pub async fn ambient_skip_next(
         &self,
         expected_track_id: Option<TrackId>,
+        expected_epoch: Option<u64>,
     ) -> Result<PlaybackCommandResult, PlaybackActorError> {
         self.request(|reply| ActorMessage::AmbientSkipNext {
             expected_track_id,
+            expected_epoch,
             reply,
         })
         .await
@@ -483,6 +508,7 @@ enum ActorMessage {
     },
     AmbientSkipNext {
         expected_track_id: Option<TrackId>,
+        expected_epoch: Option<u64>,
         reply: oneshot::Sender<Result<PlaybackCommandResult, PlaybackActorError>>,
     },
     OpenConnection {
@@ -893,9 +919,12 @@ where
             }
             ActorMessage::AmbientSkipNext {
                 expected_track_id,
+                expected_epoch,
                 reply,
             } => {
-                let result = self.execute_ambient_skip_next(expected_track_id).await;
+                let result = self
+                    .execute_ambient_skip_next(expected_track_id, expected_epoch)
+                    .await;
                 let fatal = result.as_ref().err().is_some_and(is_fatal);
                 let fatal_error = result.as_ref().err().cloned();
                 let _ = reply.send(result);
@@ -1021,6 +1050,34 @@ where
         &mut self,
         resolved: ResolvedPlaybackCommand,
     ) -> Result<PlaybackCommandResult, PlaybackActorError> {
+        // Check before sampling randomness, writing the clock or publishing. A second
+        // end for A in [A, A, B] must not become an end for the next A.
+        if resolved
+            .expected_epoch
+            .is_some_and(|epoch| epoch != self.state.position_epoch)
+        {
+            return Ok(self.result(false));
+        }
+        if let Some(connection) = resolved.guest_reporter
+            && let PlaybackCommand::ReportPosition {
+                device_id,
+                track_id,
+                ..
+            } = &resolved.command
+        {
+            // A guest's device ID alone cannot distinguish simultaneous sessions.
+            // Keep playback available but use the server clock while ambiguous.
+            if track_id.is_none()
+                || has_registered_sibling(&self.connections, connection, device_id)
+                || self
+                    .connections
+                    .get(&connection)
+                    .and_then(|r| r.registration.as_ref())
+                    .is_none_or(|registration| &registration.client_id != device_id)
+            {
+                return Ok(self.result(false));
+            }
+        }
         self.validate_resolved_command(&resolved)?;
         self.validate_live_references(&resolved.command)?;
         let sample = self.clock.sample()?;
@@ -1115,6 +1172,7 @@ where
     async fn execute_ambient_skip_next(
         &mut self,
         expected_track_id: Option<TrackId>,
+        expected_epoch: Option<u64>,
     ) -> Result<PlaybackCommandResult, PlaybackActorError> {
         let follow_next_id = (self.state.ambient.loop_mode == LoopMode::Follow
             && self.state.ambient.queue.is_empty())
@@ -1127,13 +1185,16 @@ where
                 .follow_next_id
         })
         .flatten();
-        self.execute(ResolvedPlaybackCommand::at_generation(
-            PlaybackCommand::AmbientSkipNext {
-                follow_next_id,
-                expected_track_id,
-            },
-            self.catalog.generation,
-        ))
+        self.execute(
+            ResolvedPlaybackCommand::at_generation(
+                PlaybackCommand::AmbientSkipNext {
+                    follow_next_id,
+                    expected_track_id,
+                },
+                self.catalog.generation,
+            )
+            .for_epoch(expected_epoch),
+        )
         .await
     }
 
@@ -1730,7 +1791,7 @@ fn command_requires_catalog(command: &PlaybackCommand) -> bool {
             | PlaybackCommand::SetActivePresets { .. }
             | PlaybackCommand::PresetsChanged { .. }
             | PlaybackCommand::AmbientPlayTrack(_)
-            | PlaybackCommand::AmbientSetQueue(_)
+            | PlaybackCommand::AmbientSetQueue { .. }
             | PlaybackCommand::AmbientEnqueue { .. }
             | PlaybackCommand::AmbientPlaySequence { .. }
             | PlaybackCommand::FireInterruptSequence { .. }
@@ -1823,7 +1884,7 @@ fn catalog_references_valid(
         }
         PlaybackCommand::AmbientPlayTrack(track_id)
         | PlaybackCommand::AmbientEnqueue { track_id, .. } => tracks_valid(&[*track_id]),
-        PlaybackCommand::AmbientSetQueue(track_ids)
+        PlaybackCommand::AmbientSetQueue { track_ids, .. }
         | PlaybackCommand::AmbientPlaySequence { track_ids, .. }
         | PlaybackCommand::FireInterruptSequence { track_ids, .. } => tracks_valid(track_ids),
         PlaybackCommand::AmbientSkipNext {
@@ -2898,6 +2959,141 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn occurrence_checks_precede_advancement_position_and_queue_writes()
+    -> Result<(), Box<dyn Error>> {
+        let store = Arc::new(FakeStore::default());
+        let generation = CatalogGeneration {
+            library: 1,
+            modes: 0,
+        };
+        let a = TrackId::new(1)?;
+        let b = TrackId::new(2)?;
+        let catalog = CatalogSnapshot {
+            generation,
+            tracks: Some(
+                [a, b]
+                    .into_iter()
+                    .map(|id| {
+                        (
+                            id,
+                            CatalogTrack {
+                                duration_ms: None,
+                                follow_next_id: None,
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            modes: None,
+        };
+        let spawned = start_playback_actor(
+            store.clone(),
+            TestClock::default(),
+            FirstRandom,
+            test_config(),
+            catalog,
+        )
+        .await?;
+        let handle = &spawned.handle;
+        let connection = handle.open_connection().await?;
+        for i in 0..1000 {
+            handle
+                .register_connection(connection, registration(&format!("guest-{i}"), false))
+                .await?;
+        }
+        assert!(handle.snapshot().await?.state.device_volumes.is_empty());
+        handle
+            .register_connection(connection, registration("speaker", true))
+            .await?;
+        handle
+            .execute(ResolvedPlaybackCommand::at_generation(
+                PlaybackCommand::AmbientPlaySequence {
+                    track_ids: vec![a, a, b],
+                    start_index: 0,
+                    source_playlist_id: None,
+                },
+                generation,
+            ))
+            .await?;
+        let epoch = handle.snapshot().await?.state.position_epoch;
+        assert!(
+            handle
+                .ambient_skip_next(Some(a), Some(epoch))
+                .await?
+                .changed
+        );
+        let second = handle.snapshot().await?.state;
+        assert_eq!(second.ambient.current_track_id, Some(a));
+        assert_eq!(second.ambient.queue, [b]);
+        let writes = store.writes();
+        assert!(
+            !handle
+                .ambient_skip_next(Some(a), Some(epoch))
+                .await?
+                .changed
+        );
+        let stale_edit = PlaybackCommand::AmbientSetQueue {
+            track_ids: vec![a],
+            expected_queue: Some(vec![a, b]),
+        };
+        assert_eq!(
+            handle
+                .execute(ResolvedPlaybackCommand::at_generation(
+                    stale_edit, generation
+                ))
+                .await,
+            Err(PlaybackActorError::QueueChanged)
+        );
+        assert_eq!(store.writes(), writes);
+        let report = |epoch, client| {
+            ResolvedPlaybackCommand::direct(PlaybackCommand::ReportPosition {
+                device_id: "speaker".into(),
+                position_ms: 8000,
+                track_id: Some(a),
+            })
+            .for_epoch(Some(epoch))
+            .from_guest(client)
+        };
+        assert!(
+            handle
+                .execute(report(second.position_epoch, connection))
+                .await?
+                .changed
+        );
+        handle
+            .execute(ResolvedPlaybackCommand::direct(
+                PlaybackCommand::AmbientSeek(2000),
+            ))
+            .await?;
+        let sought = handle.snapshot().await?.state;
+        assert!(
+            !handle
+                .execute(report(second.position_epoch, connection))
+                .await?
+                .changed
+        );
+        let duplicate = handle.open_connection().await?;
+        handle
+            .register_connection(duplicate, registration("speaker", false))
+            .await?;
+        assert!(
+            !handle
+                .execute(report(sought.position_epoch, duplicate))
+                .await?
+                .changed
+        );
+        assert_eq!(handle.snapshot().await?.state.ambient.position_ms, 2000);
+        assert!(handle.ambient_skip_next(None, None).await?.changed);
+        assert_eq!(
+            handle.snapshot().await?.state.ambient.current_track_id,
+            Some(b)
+        );
+        handle.shutdown();
+        spawned.task.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn server_advancer_moves_once_when_client_and_deadline_race() -> Result<(), Box<dyn Error>>
     {
         let store = Arc::new(FakeStore::default());
@@ -2985,7 +3181,7 @@ mod tests {
         assert!(states.borrow().state.ambient.queue.is_empty());
         assert_eq!(states.borrow().state.ambient.history, [first, second]);
 
-        spawned.handle.ambient_skip_next(Some(first)).await?;
+        spawned.handle.ambient_skip_next(Some(first), None).await?;
         let manually_advanced = spawned.handle.snapshot().await?;
         assert_eq!(
             manually_advanced.state.ambient.current_track_id,

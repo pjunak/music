@@ -351,6 +351,10 @@ async fn reader_loop(mut stream: SplitStream<WebSocket>, mut context: ReaderCont
     }
 }
 
+fn epoch(value: Option<music_protocol::NonNegativeI64>) -> Option<u64> {
+    value.and_then(|number| u64::try_from(number.get()).ok())
+}
+
 async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
     refresh_session_projection(context).await;
     let ReaderContext {
@@ -408,6 +412,7 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
             }
         }
         ClientAction::PositionReport {
+            position_epoch,
             position_ms,
             track_id,
         } => {
@@ -426,15 +431,16 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
                 .await;
                 return;
             };
-            let result = playback
-                .execute(ResolvedPlaybackCommand::direct(
-                    PlaybackCommand::ReportPosition {
-                        device_id: client_id,
-                        position_ms: u64::try_from(position_ms.get()).unwrap_or_default(),
-                        track_id,
-                    },
-                ))
-                .await;
+            let mut command = ResolvedPlaybackCommand::direct(PlaybackCommand::ReportPosition {
+                device_id: client_id,
+                position_ms: u64::try_from(position_ms.get()).unwrap_or_default(),
+                track_id,
+            })
+            .for_epoch(epoch(position_epoch));
+            if !authorization.authenticated() {
+                command = command.from_guest(connection_id);
+            }
+            let result = playback.execute(command).await;
             if result.is_err() {
                 queue_error(
                     writer,
@@ -478,7 +484,10 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
                 }
             }
         }
-        ClientAction::AmbientSkipNext { from_track_id } => {
+        ClientAction::AmbientSkipNext {
+            from_track_id,
+            position_epoch,
+        } => {
             let expected_track_id = match from_track_id.map(TrackId::new).transpose() {
                 Ok(track_id) => track_id,
                 Err(_) => {
@@ -486,18 +495,28 @@ async fn handle_action(action: ClientAction, context: &mut ReaderContext) {
                     return;
                 }
             };
-            if let Err(error) = playback.ambient_skip_next(expected_track_id).await {
+            if let Err(error) = playback
+                .ambient_skip_next(expected_track_id, epoch(position_epoch))
+                .await
+            {
                 tracing::warn!(error = %ErrorChain(&error), "ambient skip was rejected");
                 queue_error(writer, "playback action failed", None, cancellation).await;
             }
         }
         action => {
+            let expected_epoch = match &action {
+                ClientAction::InterruptSkipNext { position_epoch, .. } => epoch(*position_epoch),
+                _ => None,
+            };
             let result = match playback_request(action) {
                 Ok(PlaybackRequest::Direct(command)) => playback
-                    .execute(ResolvedPlaybackCommand::direct(command))
+                    .execute(ResolvedPlaybackCommand::direct(command).for_epoch(expected_epoch))
                     .await
                     .map(|_| ())
                     .map_err(|error| {
+                        if matches!(error,PlaybackActorError::QueueChanged) {
+                            return CatalogCommandError::QueueChanged.to_string();
+                        }
                         tracing::warn!(error = %ErrorChain(&error), "authenticated playback action was rejected");
                         "playback action failed".to_owned()
                     }),
@@ -536,9 +555,15 @@ fn playback_request(action: ClientAction) -> Result<PlaybackRequest, &'static st
                 volume: domain_volume(volume.get())?,
             })
         }
-        ClientAction::AmbientJumpQueue { position } => Direct(PlaybackCommand::AmbientJumpQueue(
-            usize::try_from(position.get()).map_err(|_| "queue position is too large")?,
-        )),
+        ClientAction::AmbientJumpQueue {
+            position,
+            expected_queue,
+        } => Direct(PlaybackCommand::AmbientJumpQueue {
+            position: usize::try_from(position.get()).map_err(|_| "queue position is too large")?,
+            expected_queue: expected_queue
+                .map(|ids| ids.into_iter().map(track_id).collect::<Result<_, _>>())
+                .transpose()?,
+        }),
         ClientAction::AmbientClearQueue => Direct(PlaybackCommand::AmbientClearQueue),
         ClientAction::AmbientSkipPrev => Direct(PlaybackCommand::AmbientSkipPrevious),
         ClientAction::AmbientSeek { position_ms } => Direct(PlaybackCommand::AmbientSeek(
@@ -571,7 +596,7 @@ fn playback_request(action: ClientAction) -> Result<PlaybackRequest, &'static st
                 music_protocol::CrossfadeType::Cut => DomainCrossfadeType::Cut,
             }),
         }),
-        ClientAction::InterruptSkipNext { from_track_id } => {
+        ClientAction::InterruptSkipNext { from_track_id, .. } => {
             Direct(PlaybackCommand::InterruptSkipNext {
                 expected_track_id: from_track_id.map(track_id).transpose()?,
             })
@@ -587,12 +612,18 @@ fn playback_request(action: ClientAction) -> Result<PlaybackRequest, &'static st
         ClientAction::AmbientPlayTrack { track_id: id } => {
             Catalog(CatalogRequest::PlayTrack(track_id(id)?))
         }
-        ClientAction::AmbientSetQueue { track_ids } => Catalog(CatalogRequest::SetQueue(
-            track_ids
+        ClientAction::AmbientSetQueue {
+            track_ids,
+            expected_queue,
+        } => Catalog(CatalogRequest::SetQueue {
+            track_ids: track_ids
                 .into_iter()
                 .map(track_id)
                 .collect::<Result<_, _>>()?,
-        )),
+            expected_queue: expected_queue
+                .map(|ids| ids.into_iter().map(track_id).collect::<Result<_, _>>())
+                .transpose()?,
+        }),
         ClientAction::AmbientEnqueue {
             track_id: id,
             position,

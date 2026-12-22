@@ -262,6 +262,7 @@ describe("compat-mode.js epoch reconciliation", () => {
     expect(report?.position_ms).toBe(12_300);
     // Named so the server can drop a report that crossed a track change.
     expect(report?.track_id).toBe(7);
+    expect(report?.position_epoch).toBe(0);
   });
 
   it("stays silent on reports when it is not an active output", () => {

@@ -68,6 +68,10 @@ pub enum ClientAction {
         volume: UnitInterval,
     },
     PositionReport {
+        /// Media occurrence captured when playback or a seek started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number | null")]
+        position_epoch: Option<NonNegativeI64>,
         #[ts(type = "number")]
         position_ms: NonNegativeI64,
         /// The track the position belongs to; a report for a track the
@@ -79,10 +83,14 @@ pub enum ClientAction {
         track_id: i64,
     },
     AmbientSetQueue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_queue: Option<Vec<i64>>,
         #[serde(default)]
         track_ids: Vec<i64>,
     },
     AmbientJumpQueue {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_queue: Option<Vec<i64>>,
         #[ts(type = "number")]
         position: NonNegativeI64,
     },
@@ -92,6 +100,10 @@ pub enum ClientAction {
     },
     AmbientClearQueue,
     AmbientSkipNext {
+        /// Media occurrence captured when playback or a seek started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number | null")]
+        position_epoch: Option<NonNegativeI64>,
         from_track_id: Option<i64>,
     },
     AmbientSkipPrev,
@@ -161,6 +173,10 @@ pub enum ClientAction {
         duck_to: Option<UnitInterval>,
     },
     InterruptSkipNext {
+        /// Media occurrence captured when playback or a seek started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(type = "number | null")]
+        position_epoch: Option<NonNegativeI64>,
         from_track_id: Option<i64>,
     },
     InterruptSeek {
@@ -284,6 +300,29 @@ mod tests {
         canonical: Value,
         id: String,
         input: Value,
+    }
+
+    #[test]
+    fn occurrence_and_queue_guards_are_additive() -> Result<(), Box<dyn Error>> {
+        for action in [
+            serde_json::json!({"type":"ambient_skip_next","from_track_id":2,"position_epoch":8}),
+            serde_json::json!({"type":"interrupt_skip_next","from_track_id":2,"position_epoch":9}),
+            serde_json::json!({"type":"position_report","track_id":2,"position_ms":0,"position_epoch":10}),
+            serde_json::json!({"type":"ambient_set_queue","track_ids":[3],"expected_queue":[3,3]}),
+            serde_json::json!({"type":"ambient_jump_queue","position":1,"expected_queue":[3,3]}),
+        ] {
+            assert_eq!(
+                serde_json::to_value(ClientAction::from_value(action.clone())?)?,
+                action
+            );
+        }
+        assert!(
+            ClientAction::from_value(
+                serde_json::json!({"type":"ambient_skip_next","position_epoch":-1})
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     #[test]

@@ -172,7 +172,7 @@ async fn run_connection(
                     local_output = current_local_output;
                     send_action(&mut writer, register_action(&runtime, local_output)?).await?;
                 }
-                if let Some((track_id, position_ms)) = runtime
+                if let Some((track_id, epoch, position_ms)) = runtime
                     .position_report()
                     .await
                     .map_err(ConnectionError::Audio)?
@@ -182,6 +182,7 @@ async fn run_connection(
                     send_action(
                         &mut writer,
                         ClientAction::PositionReport {
+                            position_epoch: Some(NonNegativeI64::new(epoch).map_err(|error| ConnectionError::Fatal(error.to_string()))?),
                             position_ms,
                             track_id: Some(track_id),
                         },

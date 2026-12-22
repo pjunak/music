@@ -25,7 +25,10 @@ const ATTEMPTS: usize = 2;
 pub enum CatalogRequest {
     SetActiveMode(Option<String>),
     PlayTrack(TrackId),
-    SetQueue(Vec<TrackId>),
+    SetQueue {
+        track_ids: Vec<TrackId>,
+        expected_queue: Option<Vec<TrackId>>,
+    },
     Enqueue {
         track_id: TrackId,
         position: Option<usize>,
@@ -63,6 +66,7 @@ pub enum CatalogRequest {
 pub enum CatalogCommandError {
     NotReady,
     PlaybackFailed,
+    QueueChanged,
     CatalogChanged,
     UnknownMode(String),
     ModeChanged,
@@ -112,6 +116,7 @@ impl Display for CatalogCommandError {
             Self::NotReady => {
                 formatter.write_str("the required library or mode catalog is not ready")
             }
+            Self::QueueChanged => formatter.write_str("Queue changed. Review it and try again."),
             Self::PlaybackFailed => formatter.write_str("playback action failed"),
             Self::CatalogChanged => formatter.write_str("catalog changed; retry the request"),
             Self::UnknownMode(mode) => write!(formatter, "unknown mode: {mode}"),
@@ -393,6 +398,7 @@ impl CatalogCommands {
                 tokio::task::yield_now().await;
                 Ok(Attempt::Stale)
             }
+            Err(PlaybackActorError::QueueChanged) => Err(CatalogCommandError::QueueChanged),
             Err(PlaybackActorError::InvalidCatalogReference) => Ok(Attempt::InvalidReference),
             Err(error) => {
                 tracing::warn!(error = %crate::ErrorChain(&error), "catalog playback action was rejected");
@@ -641,7 +647,13 @@ fn resolve_simple(
             PlaybackCommand::SetActiveMode(mode_id.clone())
         }
         CatalogRequest::PlayTrack(track_id) => PlaybackCommand::AmbientPlayTrack(*track_id),
-        CatalogRequest::SetQueue(track_ids) => PlaybackCommand::AmbientSetQueue(track_ids.clone()),
+        CatalogRequest::SetQueue {
+            track_ids,
+            expected_queue,
+        } => PlaybackCommand::AmbientSetQueue {
+            track_ids: track_ids.clone(),
+            expected_queue: expected_queue.clone(),
+        },
         CatalogRequest::Enqueue { track_id, position } => PlaybackCommand::AmbientEnqueue {
             track_id: *track_id,
             position: *position,

@@ -941,8 +941,8 @@
     setInterval(function () {
       if (!wsSend || !lastIsPlaying) return;
       var pos = engine.getPositionMs();
-      if (pos == null) return;
-      wsSend({ type: "position_report", position_ms: pos, track_id: lastTrackId == null ? null : lastTrackId });
+      if (pos == null || lastTrackId == null || lastEpoch == null) return;
+      wsSend({ type: "position_report", position_ms: pos, track_id: lastTrackId, position_epoch: lastEpoch });
     }, 1000);
 
     // Progress bar interpolator. Server pushes position only on state

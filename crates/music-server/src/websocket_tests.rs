@@ -253,7 +253,7 @@ async fn guest_socket_registers_but_cannot_control_playback() -> Result<(), Box<
     let mut saw_self_projection = false;
     for _ in 0..4 {
         if let ServerMessage::StateChanged { state } = next_protocol_message(&mut socket).await?
-            && state.device_volumes.contains_key("living-room-tv")
+            && state.device_volumes.is_empty()
             && state.connected_devices.is_empty()
         {
             saw_self_projection = true;
@@ -264,15 +264,15 @@ async fn guest_socket_registers_but_cannot_control_playback() -> Result<(), Box<
 
     socket
         .send(TungsteniteMessage::Text(
-            serde_json::json!({"type":"position_report","position_ms":1234})
+            serde_json::json!({"type":"position_report","position_ms":1234,"track_id":1})
                 .to_string()
                 .into(),
         ))
         .await?;
-    assert!(matches!(
-        next_protocol_message(&mut socket).await?,
-        ServerMessage::Error { detail, .. } if detail.contains("active outputs")
-    ));
+    // Registration may publish presence and the filtered self projection separately.
+    let _ = wait_for_protocol_message(&mut socket, "the inactive report rejection", |message| {
+        matches!(message,ServerMessage::Error { detail, .. } if detail.contains("active outputs"))
+    }).await?;
 
     socket.close(None).await?;
     let _ = shutdown_tx.send(());
@@ -747,6 +747,17 @@ async fn catalog_scoped_actions_resolve_before_mutating_playback() -> Result<(),
     })
     .await?;
 
+    for stale in [
+        serde_json::json!({"type":"ambient_set_queue","track_ids":[],"expected_queue":[track_ids[0],track_ids[2]]}),
+        serde_json::json!({"type":"ambient_jump_queue","position":0,"expected_queue":[track_ids[0]]}),
+    ] {
+        socket
+            .send(TungsteniteMessage::Text(stale.to_string().into()))
+            .await?;
+        wait_for_protocol_message(&mut socket, "the stale queue conflict", |message| {
+            matches!(message,ServerMessage::Error { detail, .. } if detail.contains("Queue changed"))
+        }).await?;
+    }
     socket
         .send(TungsteniteMessage::Text(
             serde_json::json!({
@@ -826,15 +837,45 @@ async fn catalog_scoped_actions_resolve_before_mutating_playback() -> Result<(),
             .into(),
         ))
         .await?;
-    let _ = wait_for_protocol_message(&mut socket, "the resolved interrupt", |message| {
-        matches!(message, ServerMessage::StateChanged { state }
+    let interruption =
+        wait_for_protocol_message(&mut socket, "the resolved interrupt", |message| {
+            matches!(message, ServerMessage::StateChanged { state }
             if state.interrupt.as_ref().is_some_and(|interrupt|
                 interrupt.current_track_id == track_ids[0]
                     && interrupt.fade_in_ms == 25
                     && interrupt.fade_out_ms == 50
                     && interrupt.duck_to == Some(0.4)))
-    })
-    .await?;
+        })
+        .await?;
+    let ServerMessage::StateChanged { state } = interruption else {
+        return Err("missing interrupt".into());
+    };
+    // An interrupt seek starts a new occurrence of the very same recording.
+    // Order a later volume change as a barrier so a dropped action is observable.
+    for action in [
+        serde_json::json!({"type":"interrupt_seek","position_ms":1200}),
+        serde_json::json!({"type":"interrupt_skip_next","from_track_id":track_ids[0],"position_epoch":state.position_epoch}),
+        serde_json::json!({"type":"position_report","track_id":track_ids[0],"position_ms":99999,"position_epoch":state.position_epoch}),
+        serde_json::json!({"type":"set_device_volume","device_id":"controller","volume":0.44}),
+    ] {
+        socket
+            .send(TungsteniteMessage::Text(action.to_string().into()))
+            .await?;
+    }
+    let barrier = wait_for_protocol_message(&mut socket, "the volume after the stale events", |message| {
+        matches!(message, ServerMessage::StateChanged {state} if state.device_volumes.get("controller")==Some(&0.44))
+    }).await?;
+    let ServerMessage::StateChanged { state: after } = barrier else {
+        return Err("missing state".into());
+    };
+    assert_eq!(after.position_epoch, state.position_epoch + 1);
+    let interrupt = after.interrupt.ok_or("stale end cancelled the interrupt")?;
+    assert_eq!(interrupt.current_track_id, track_ids[0]);
+    assert!((1200..10000).contains(&interrupt.position_ms));
+    assert_ne!(
+        after.last_position_report.map(|report| report.position_ms),
+        Some(99999)
+    );
 
     socket.close(None).await?;
     let _ = shutdown_tx.send(());

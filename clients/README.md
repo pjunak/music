@@ -223,16 +223,25 @@ For an output, following without driving is exactly right. The narrow consequenc
   another is already on); any other connected device can be enabled from the Console.
   An appliance may instead keep a local on/off (the reference client's default) and ignore live
   membership unless `--respect-console` is set.
-- **Position reporting is allowed (and optional).** A guest that is currently an *active*
-  output may send `{"type": "position_report", "position_ms": …, "track_id": …}` (~1 Hz) —
-  being toggled on by the operator is the authorization. It's a drift correction, not a
-  requirement: the server's clock ticks on its own either way. Always send `track_id`, the
-  track your position belongs to: a report that crosses a track change would otherwise move
-  the *next* track, and the server drops one whose track is no longer playing.
+- **Position reporting is optional.** An active output, including a guest, may send
+  `{"type":"position_report","position_ms":1500,"track_id":7,"position_epoch":42}` once a
+  second. Capture the epoch with the media when loading or seeking. The server
+  ignores stale reports. Guest reports need a track and a unique live registration
+  for that device. The guest projection hides the last reporter. Registration
+  alone never creates a persistent volume override.
 - **Volume is server-owned per device.** Read `device_volumes[client_id]`; a separate local
   control is only a hardware/appliance gain that controllers cannot observe.
 
 Transport and other canonical state mutations still require an authenticated operator session.
+Automatic ends send `{"type":"ambient_skip_next","from_track_id":7,"position_epoch":42}`
+or the equivalent `interrupt_skip_next`. Only authenticated controllers can send them.
+Manual Next omits both guards. Legacy v2 events without an epoch still use their
+track check and can be ambiguous across repeated tracks and seeks. A first fresh
+snapshot on reconnect should correct the local position once even in the same epoch.
+
+For edits based on displayed queue slots, pass the ordered list of track IDs as
+`expected_queue` on `ambient_set_queue` and `ambient_jump_queue`. The actor rejects the
+action if that queue has changed. Unconditional requests remain supported.
 Authenticated controllers that let an operator choose a queued slot should send
 `{"type":"ambient_jump_queue","position":N}`. The server performs that jump atomically: the
 selected zero-based slot becomes current, earlier unplayed slots are discarded, and the queue tail

@@ -321,8 +321,14 @@ pub enum PlaybackCommand {
         track_id: Option<TrackId>,
     },
     AmbientPlayTrack(TrackId),
-    AmbientSetQueue(Vec<TrackId>),
-    AmbientJumpQueue(usize),
+    AmbientSetQueue {
+        track_ids: Vec<TrackId>,
+        expected_queue: Option<Vec<TrackId>>,
+    },
+    AmbientJumpQueue {
+        position: usize,
+        expected_queue: Option<Vec<TrackId>>,
+    },
     AmbientEnqueue {
         track_id: TrackId,
         position: Option<usize>,
@@ -400,6 +406,7 @@ pub struct Reduction {
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum PlaybackError {
+    QueueChanged,
     InvalidTrackId(i64),
     InvalidUnitInterval,
     InvalidClock,
@@ -414,6 +421,7 @@ pub enum PlaybackError {
 impl Display for PlaybackError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
+            Self::QueueChanged => "queue changed during edit",
             Self::InvalidTrackId(_) => "track id must be positive",
             Self::InvalidUnitInterval => "value must be finite and between zero and one",
             Self::InvalidClock => "clock sample must contain a finite non-negative wall time",
@@ -434,6 +442,18 @@ pub fn reduce(
     command: PlaybackCommand,
     context: ReductionContext,
 ) -> Result<Reduction, PlaybackError> {
+    if let PlaybackCommand::AmbientSetQueue {
+        expected_queue: Some(expected),
+        ..
+    }
+    | PlaybackCommand::AmbientJumpQueue {
+        expected_queue: Some(expected),
+        ..
+    } = &command
+        && *expected != current.ambient.queue
+    {
+        return Err(PlaybackError::QueueChanged);
+    }
     let mut next = current.clone();
     let mut events = Vec::new();
     let mut publish_state = true;
@@ -521,8 +541,10 @@ pub fn reduce(
             ambient_play_track(&mut next, track_id, context.clock.monotonic_ms)?;
             true
         }
-        PlaybackCommand::AmbientSetQueue(track_ids) => ambient_set_queue(&mut next, track_ids),
-        PlaybackCommand::AmbientJumpQueue(position) => {
+        PlaybackCommand::AmbientSetQueue { track_ids, .. } => {
+            ambient_set_queue(&mut next, track_ids)
+        }
+        PlaybackCommand::AmbientJumpQueue { position, .. } => {
             ambient_jump_queue(&mut next, position, context.clock.monotonic_ms)?
         }
         PlaybackCommand::AmbientEnqueue { track_id, position } => {
@@ -718,13 +740,8 @@ fn set_active_mode(state: &mut PlaybackState, mode_id: Option<String>) -> bool {
 }
 
 fn register_device(state: &mut PlaybackState, device_id: String, activate: bool) -> bool {
+    // Registration is presence. Only an explicit volume edit creates an override.
     let mut changed = false;
-    if !state.device_volumes.contains_key(&device_id) {
-        state
-            .device_volumes
-            .insert(device_id.clone(), state.default_device_volume);
-        changed = true;
-    }
     // A single-output mode never lets an output-by-default connection take
     // the room from the output the operator already chose.
     let slot_free = state.multiple_outputs || state.active_output_device_ids.is_empty();
@@ -1647,7 +1664,7 @@ mod tests {
         assert_eq!(first.active_output_device_ids, ["tv"]);
         let second = apply(&first, register("speaker"), 1_000)?;
         assert_eq!(second.active_output_device_ids, ["tv"]);
-        assert!(second.device_volumes.contains_key("speaker"));
+        assert!(second.device_volumes.is_empty());
 
         let multiple = PlaybackState {
             multiple_outputs: true,

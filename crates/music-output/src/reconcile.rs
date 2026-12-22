@@ -32,6 +32,7 @@ pub struct Reconciler {
     local_on: bool,
     local_volume: f64,
     state: Option<PlayerState>,
+    received_at: std::time::Instant,
     loaded_url: Option<String>,
     last_epoch: Option<i64>,
     /// Set while this output is switched off: the room may move on meanwhile,
@@ -56,6 +57,7 @@ impl Reconciler {
             local_on,
             local_volume: clamp01(local_volume),
             state: None,
+            received_at: std::time::Instant::now(),
             loaded_url: None,
             last_epoch: None,
             resync_position: false,
@@ -79,11 +81,15 @@ impl Reconciler {
                 commands: Vec::new(),
             };
         }
+        // Local toggles may use a cached snapshot while the socket reconnects.
+        // Consume this first-frame correction only on a fresh publication.
+        self.resync_position |= !self.has_state_this_connection;
+        self.received_at = std::time::Instant::now();
         self.state = Some(state);
         self.has_state_this_connection = true;
         ReconcileOutcome {
             accepted: true,
-            commands: self.reconcile(),
+            commands: self.reconcile(0.0),
         }
     }
 
@@ -94,7 +100,7 @@ impl Reconciler {
         if let Some(volume) = volume {
             self.local_volume = clamp01(volume);
         }
-        self.reconcile()
+        self.reconcile(self.received_at.elapsed().as_secs_f64())
     }
 
     #[must_use]
@@ -123,14 +129,16 @@ impl Reconciler {
     /// The track a position report would describe, or `None` when this
     /// output may not report: only an active output that is playing does.
     #[must_use]
-    pub fn position_report_track(&self) -> Option<i64> {
+    pub fn position_report_track(&self) -> Option<(i64, i64)> {
         let state = self.state.as_ref()?;
         let (track_id, playing) = self.active_lane();
         let active = state
             .active_output_device_ids
             .iter()
             .any(|device_id| device_id == &self.client_id);
-        track_id.filter(|_| self.local_on && playing && active)
+        track_id
+            .filter(|_| self.has_state_this_connection && self.local_on && playing && active)
+            .map(|id| (id, state.position_epoch))
     }
 
     /// Whether this output plays by its local switch alone, which the server
@@ -153,7 +161,7 @@ impl Reconciler {
                     .any(|device_id| device_id == &self.client_id))
     }
 
-    fn reconcile(&mut self) -> Vec<PlaybackCommand> {
+    fn reconcile(&mut self, elapsed_seconds: f64) -> Vec<PlaybackCommand> {
         let Some(state) = self.state.as_ref() else {
             return Vec::new();
         };
@@ -191,7 +199,7 @@ impl Reconciler {
 
         let track_id = track_id.unwrap_or_default();
         let url = self.stream_url(track_id);
-        let start_seconds = nonnegative_seconds(position_ms);
+        let start_seconds = nonnegative_seconds(position_ms) + elapsed_seconds;
         if self.loaded_url.as_deref() != Some(&url) {
             commands.push(PlaybackCommand::Load {
                 url: url.clone(),
@@ -301,7 +309,9 @@ mod tests {
         // The room played on for a minute while this output was off.
         reconciler.on_state(state(2, 7, 65_000, 2));
         let back_on = reconciler.set_local(Some(true), None);
-        assert!(back_on.contains(&PlaybackCommand::SeekAbsolute(65.0)));
+        assert!(back_on.iter().any(
+            |cmd| matches!(cmd, PlaybackCommand::SeekAbsolute(pos) if (65.0..66.0).contains(pos))
+        ));
         assert_eq!(back_on.last(), Some(&PlaybackCommand::SetPaused(false)));
 
         // A plain server pause and resume keeps the position it paused at.
@@ -318,6 +328,32 @@ mod tests {
     }
 
     #[test]
+    fn local_resume_projects_time_and_rejoin_corrects_the_same_epoch_once() {
+        let mut output = reconciler();
+        output.on_state(state(6, 7, 5000, 2));
+        output.set_local(Some(false), None);
+        output.begin_connection();
+        output.received_at -= std::time::Duration::from_secs(60);
+        let resume = output.set_local(Some(true), None);
+        assert!(resume.iter().any(
+            |cmd| matches!(cmd, PlaybackCommand::SeekAbsolute(pos) if (65.0..66.0).contains(pos))
+        ));
+        let fresh = output.on_state(state(1, 7, 68100, 2));
+        assert!(
+            fresh
+                .commands
+                .contains(&PlaybackCommand::SeekAbsolute(68.1))
+        );
+        assert!(
+            !output
+                .on_state(state(2, 7, 69999, 2))
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, PlaybackCommand::SeekAbsolute(_)))
+        );
+    }
+
+    #[test]
     fn reports_name_the_playing_track_only_as_an_active_output() {
         let mut reconciler = reconciler();
         let mut current = state(1, 7, 0, 1);
@@ -330,7 +366,7 @@ mod tests {
             .active_output_device_ids
             .push("headless-fixture".to_owned());
         reconciler.on_state(current);
-        assert_eq!(reconciler.position_report_track(), Some(7));
+        assert_eq!(reconciler.position_report_track(), Some((7, 1)));
         reconciler.set_local(Some(false), None);
         assert_eq!(reconciler.position_report_track(), None);
         assert!(!reconciler.local_output());
