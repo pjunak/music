@@ -683,8 +683,9 @@ async fn load_tracks(
         return Ok(BTreeMap::new());
     }
     let unique = track_ids.iter().copied().collect::<BTreeSet<_>>();
-    let mut query =
-        QueryBuilder::<Sqlite>::new(format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id IN ("));
+    let mut query = QueryBuilder::<Sqlite>::new(format!(
+        "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id IN ("
+    ));
     let mut separated = query.separated(", ");
     for track_id in unique {
         separated.push_bind(track_id);
@@ -700,8 +701,9 @@ async fn load_track(
     transaction: &mut Transaction<'_, Sqlite>,
     track_id: i64,
 ) -> Result<Option<IndexedTrack>, StorageError> {
-    let mut query =
-        QueryBuilder::<Sqlite>::new(format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = "));
+    let mut query = QueryBuilder::<Sqlite>::new(format!(
+        "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id = "
+    ));
     query.push_bind(track_id);
     let row = query.build().fetch_optional(&mut **transaction).await?;
     row.as_ref().map(indexed_track_from_row).transpose()
@@ -711,8 +713,9 @@ async fn load_automatic_source(
     transaction: &mut Transaction<'_, Sqlite>,
     _tag_sources: AutomaticTagSources,
 ) -> Result<AutomaticPlaylistSource, StorageError> {
-    let mut query =
-        QueryBuilder::<Sqlite>::new(format!("SELECT {TRACK_COLUMNS} FROM tracks ORDER BY id"));
+    let mut query = QueryBuilder::<Sqlite>::new(format!(
+        "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks ORDER BY id"
+    ));
     let rows = query.build().fetch_all(&mut **transaction).await?;
     let tracks = rows
         .iter()

@@ -4158,6 +4158,74 @@
         ],
         "type": "object"
       },
+      "MissingAction": {
+        "oneOf": [
+          {
+            "enum": [
+              "forget"
+            ],
+            "type": "string"
+          },
+          {
+            "properties": {
+              "relink": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "relink"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "MissingTrackOut": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "has_original": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "has_original",
+          "candidates"
+        ],
+        "type": "object"
+      },
+      "MissingTracksOut": {
+        "properties": {
+          "generation": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tracks": {
+            "items": {
+              "$ref": "#/components/schemas/MissingTrackOut"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generation",
+          "tracks"
+        ],
+        "type": "object"
+      },
       "ModeDetail": {
         "properties": {
           "cues": {
@@ -6781,6 +6849,33 @@
           "updated",
           "removed",
           "unchanged"
+        ],
+        "type": "object"
+      },
+      "ResolveMissing": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/MissingAction"
+          },
+          "generation": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "path",
+          "generation",
+          "action"
         ],
         "type": "object"
       },
@@ -11613,6 +11708,52 @@
               }
             },
             "description": "Validation Error"
+          }
+        },
+        "tags": [
+          "library"
+        ]
+      }
+    },
+    "/api/library/missing": {
+      "get": {
+        "operationId": "missing_tracks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MissingTracksOut"
+                }
+              }
+            },
+            "description": "Missing tracks"
+          }
+        },
+        "tags": [
+          "library"
+        ]
+      }
+    },
+    "/api/library/missing/resolve": {
+      "post": {
+        "operationId": "resolve_missing",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveMissing"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Resolved"
+          },
+          "409": {
+            "description": "Library changed"
           }
         },
         "tags": [

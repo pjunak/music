@@ -12,8 +12,9 @@ use music_application::library::{
     LibraryFileMutationOutcome, LibraryFuture, LibraryIndexMutationCommit,
     LibraryMutationRepository, LibraryRepository, LibrarySearch, LibrarySearchResult,
     LibrarySortKey, LibraryStatus, LibraryTrackMutationCommit, LibraryUploadMutationCommit,
-    ReconciliationCommit, ReconciliationStatus, ReconciliationSummary, SortOrder,
-    TrackMetadataField, TrackMetadataPatch, TrackMetadataPatchValue,
+    MissingDecision, MissingTrack, ReconciliationCommit, ReconciliationStatus,
+    ReconciliationSummary, SortOrder, TrackMetadataField, TrackMetadataPatch,
+    TrackMetadataPatchValue,
 };
 use music_application::recovery::RecoveryJournalId;
 use music_domain::{
@@ -37,25 +38,25 @@ const MAX_RECONCILIATION_TRACKS: usize = 1_000_000;
 const RECONCILIATION_BATCH_SIZE: usize = 500;
 const MAX_CLEANUP_BATCH_JSON_BYTES: i64 = 16 * 1024 * 1024;
 const UPDATED_COUNT_SQL: &str = "SELECT COUNT(*) FROM temp.library_scan_stage AS staged \
-    JOIN tracks ON tracks.path = staged.path WHERE \
+    JOIN tracks ON tracks.path = staged.path WHERE tracks.missing = 0 AND (\
     tracks.title IS NOT staged.title OR tracks.artist IS NOT staged.artist OR \
     tracks.album_artist IS NOT staged.album_artist OR tracks.album IS NOT staged.album OR \
     tracks.track_no IS NOT staged.track_no OR tracks.disc_no IS NOT staged.disc_no OR \
     tracks.year IS NOT staged.year OR tracks.release_date IS NOT staged.release_date OR tracks.original_release_date IS NOT staged.original_release_date OR tracks.composer IS NOT staged.composer OR tracks.genre IS NOT staged.genre OR \
     tracks.length_s IS NOT staged.length_s OR tracks.bpm IS NOT staged.bpm OR \
-    tracks.size_bytes IS NOT staged.size_bytes OR tracks.mtime IS NOT staged.mtime";
+    tracks.size_bytes IS NOT staged.size_bytes OR tracks.mtime IS NOT staged.mtime)";
 const TRACK_UPSERT_SQL: &str = "INSERT INTO tracks (\
         path, title, artist, album_artist, album, track_no, disc_no, year, release_date, original_release_date, composer, genre, length_s, bpm, \
         display_title, origin, size_bytes, mtime, added_at\
     ) SELECT path, title, artist, album_artist, album, track_no, disc_no, year, release_date, original_release_date, composer, genre, length_s, \
              bpm, '', '', size_bytes, mtime, CURRENT_TIMESTAMP \
       FROM temp.library_scan_stage WHERE true \
-      ON CONFLICT(path) DO UPDATE SET \
+      ON CONFLICT(path) DO UPDATE SET missing = 0, \
         title = excluded.title, artist = excluded.artist, album_artist = excluded.album_artist, \
         album = excluded.album, track_no = excluded.track_no, disc_no = excluded.disc_no, \
         year = excluded.year, release_date = excluded.release_date, original_release_date = excluded.original_release_date, composer = excluded.composer, genre = excluded.genre, length_s = excluded.length_s, \
         bpm = excluded.bpm, size_bytes = excluded.size_bytes, mtime = excluded.mtime \
-      WHERE tracks.title IS NOT excluded.title OR tracks.artist IS NOT excluded.artist OR \
+      WHERE tracks.missing = 1 OR tracks.title IS NOT excluded.title OR tracks.artist IS NOT excluded.artist OR \
         tracks.album_artist IS NOT excluded.album_artist OR tracks.album IS NOT excluded.album OR \
         tracks.track_no IS NOT excluded.track_no OR tracks.disc_no IS NOT excluded.disc_no OR \
         tracks.year IS NOT excluded.year OR tracks.release_date IS NOT excluded.release_date OR tracks.original_release_date IS NOT excluded.original_release_date OR tracks.composer IS NOT excluded.composer OR tracks.genre IS NOT excluded.genre OR \
@@ -67,10 +68,43 @@ impl LibraryRepository for SqliteStorage {
         Box::pin(async move { self.read_library_status().await.map_err(box_storage) })
     }
 
+    fn missing_tracks(&self) -> LibraryFuture<'_, Vec<MissingTrack>> {
+        Box::pin(async move {
+            let rows = sqlx::query("SELECT id,path,size_bytes, EXISTS(SELECT 1 FROM track_originals WHERE track_id=tracks.id) AS kept FROM tracks WHERE missing=1 ORDER BY path").fetch_all(&self.pool).await?;
+            if rows.is_empty() {
+                return Ok(vec![]);
+            }
+            let mut candidates = BTreeMap::<i64, Vec<String>>::new();
+            for (size, path) in sqlx::query_as::<_, (i64, String)>(RELINK_CANDIDATES)
+                .fetch_all(&self.pool)
+                .await?
+            {
+                candidates.entry(size).or_default().push(path);
+            }
+            rows.iter()
+                .map(|row| {
+                    let has_original: bool = row.try_get("kept")?;
+                    let size: i64 = row.try_get("size_bytes")?;
+                    Ok(MissingTrack {
+                        id: TrackId::new(row.try_get("id")?)?,
+                        path: row.try_get("path")?,
+                        has_original,
+                        candidates: if has_original {
+                            vec![]
+                        } else {
+                            candidates.get(&size).cloned().unwrap_or_default()
+                        },
+                    })
+                })
+                .collect()
+        })
+    }
+
     fn all_tracks(&self) -> LibraryFuture<'_, Vec<IndexedTrack>> {
         Box::pin(async move {
-            let mut query =
-                QueryBuilder::<Sqlite>::new(format!("SELECT {TRACK_COLUMNS} FROM tracks"));
+            let mut query = QueryBuilder::<Sqlite>::new(format!(
+                "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks"
+            ));
             query.push(" ORDER BY path, id");
             let rows = query
                 .build()
@@ -87,11 +121,13 @@ impl LibraryRepository for SqliteStorage {
 
     fn catalog_track_ids(&self) -> LibraryFuture<'_, Vec<TrackId>> {
         Box::pin(async move {
-            let rows = sqlx::query_scalar::<_, i64>("SELECT id FROM tracks ORDER BY path, id")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(StorageError::from)
-                .map_err(box_storage)?;
+            let rows = sqlx::query_scalar::<_, i64>(
+                "SELECT id FROM available_tracks AS tracks ORDER BY path, id",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StorageError::from)
+            .map_err(box_storage)?;
             rows.into_iter()
                 .map(|id| {
                     TrackId::new(id)
@@ -104,11 +140,13 @@ impl LibraryRepository for SqliteStorage {
 
     fn playback_catalog(&self) -> LibraryFuture<'_, Vec<LibraryCatalogTrack>> {
         Box::pin(async move {
-            let rows = sqlx::query("SELECT id, path, length_s FROM tracks ORDER BY path, id")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(StorageError::from)
-                .map_err(box_storage)?;
+            let rows = sqlx::query(
+                "SELECT id, path, length_s FROM available_tracks AS tracks ORDER BY path, id",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StorageError::from)
+            .map_err(box_storage)?;
             rows.iter()
                 .map(library_catalog_track_from_row)
                 .collect::<Result<Vec<_>, _>>()
@@ -119,7 +157,7 @@ impl LibraryRepository for SqliteStorage {
     fn track(&self, track_id: TrackId) -> LibraryFuture<'_, Option<IndexedTrack>> {
         Box::pin(async move {
             let mut query = QueryBuilder::<Sqlite>::new(format!(
-                "SELECT {TRACK_COLUMNS} FROM tracks WHERE id = "
+                "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id = "
             ));
             query.push_bind(track_id.get());
             let row = query
@@ -139,7 +177,7 @@ impl LibraryRepository for SqliteStorage {
     ) -> LibraryFuture<'a, Option<IndexedTrack>> {
         Box::pin(async move {
             let mut query = QueryBuilder::<Sqlite>::new(format!(
-                "SELECT {TRACK_COLUMNS} FROM tracks WHERE path = "
+                "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE path = "
             ));
             query.push_bind(path.as_str());
             let row = query
@@ -162,7 +200,7 @@ impl LibraryRepository for SqliteStorage {
                 return Ok(Vec::new());
             }
             let mut query = QueryBuilder::<Sqlite>::new(format!(
-                "SELECT {TRACK_COLUMNS} FROM tracks WHERE id IN ("
+                "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id IN ("
             ));
             let mut separated = query.separated(", ");
             for track_id in track_ids {
@@ -193,7 +231,8 @@ impl LibraryRepository for SqliteStorage {
         Box::pin(async move {
             let pattern = (!request.query.is_empty())
                 .then(|| format!("%{}%", escape_like(&request.query.to_lowercase())));
-            let mut count = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM tracks");
+            let mut count =
+                QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM available_tracks AS tracks");
             if let Some(pattern) = pattern.as_deref() {
                 push_search_filter(&mut count, pattern);
             }
@@ -207,8 +246,9 @@ impl LibraryRepository for SqliteStorage {
                 .map_err(|_| StorageError::InvalidLibraryRecord("track count is negative"))
                 .map_err(box_storage)?;
 
-            let mut query =
-                QueryBuilder::<Sqlite>::new(format!("SELECT {TRACK_COLUMNS} FROM tracks"));
+            let mut query = QueryBuilder::<Sqlite>::new(format!(
+                "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks"
+            ));
             if let Some(pattern) = pattern.as_deref() {
                 push_search_filter(&mut query, pattern);
             }
@@ -242,16 +282,17 @@ impl LibraryRepository for SqliteStorage {
         directory: Option<&'a LibraryPath>,
     ) -> LibraryFuture<'a, Vec<IndexedTrack>> {
         Box::pin(async move {
-            let mut query =
-                QueryBuilder::<Sqlite>::new(format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE "));
+            let mut query = QueryBuilder::<Sqlite>::new(format!(
+                "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE "
+            ));
             if let Some(directory) = directory {
-                let prefix = escape_like(&format!("{}/", directory.as_str()));
+                let prefix = format!("{}/", directory.as_str());
                 query
-                    .push("path LIKE ")
-                    .push_bind(format!("{prefix}%"))
-                    .push(" ESCAPE '\\' AND path NOT LIKE ")
-                    .push_bind(format!("{prefix}%/%"))
-                    .push(" ESCAPE '\\'");
+                    .push("instr(path, ")
+                    .push_bind(prefix.clone())
+                    .push(") = 1 AND instr(substr(path,length(")
+                    .push_bind(prefix)
+                    .push(")+1), '/') = 0");
             } else {
                 query.push("instr(path, '/') = 0");
             }
@@ -271,11 +312,13 @@ impl LibraryRepository for SqliteStorage {
 
     fn folder_track_counts(&self) -> LibraryFuture<'_, BTreeMap<LibraryPath, u64>> {
         Box::pin(async move {
-            let paths = sqlx::query_scalar::<_, String>("SELECT path FROM tracks ORDER BY path")
-                .fetch_all(&self.pool)
-                .await
-                .map_err(StorageError::from)
-                .map_err(box_storage)?;
+            let paths = sqlx::query_scalar::<_, String>(
+                "SELECT path FROM available_tracks AS tracks ORDER BY path",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StorageError::from)
+            .map_err(box_storage)?;
             let mut counts = BTreeMap::new();
             for stored in paths {
                 let mut parent = LibraryPath::parse(stored)
@@ -746,7 +789,77 @@ impl CleanupMutationRepository for SqliteStorage {
     }
 }
 
+// A relink may retire a freshly indexed path, never a second authored track.
+const RELINK_CANDIDATES: &str = "SELECT size_bytes,path FROM available_tracks t
+    WHERE display_title='' AND origin=''
+    AND NOT EXISTS (SELECT 1 FROM playlist_items WHERE track_id=t.id)
+    AND NOT EXISTS (SELECT 1 FROM track_originals WHERE track_id=t.id)
+    AND NOT EXISTS (SELECT 1 FROM track_user_tags WHERE track_id=t.id)
+    AND NOT EXISTS (SELECT 1 FROM track_analysis_tag_reviews WHERE track_id=t.id)
+    ORDER BY path";
+
 impl LibraryMutationRepository for SqliteStorage {
+    fn reserved_path<'a>(&'a self, path: &'a LibraryPath, folder: bool) -> LibraryFuture<'a, bool> {
+        Box::pin(async move {
+            Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tracks WHERE missing=1 AND (path=? OR (? AND instr(path, ? || '/')=1)))")
+                .bind(path.as_str()).bind(folder).bind(path.as_str()).fetch_one(&self.pool).await?)
+        })
+    }
+
+    fn resolve_missing(&self, decision: MissingDecision) -> LibraryFuture<'_, bool> {
+        Box::pin(async move {
+            let _admission = self.write_gate.lock().await;
+            let mut tx = self.pool.begin_with(BEGIN_WRITE).await?;
+            let id = decision.id.get();
+            let size:Option<i64>=sqlx::query_scalar("SELECT size_bytes FROM tracks
+                WHERE id=? AND path=? AND missing=1 AND NOT EXISTS(SELECT 1 FROM track_originals WHERE track_id=tracks.id)
+                AND EXISTS (SELECT 1 FROM library_state WHERE id=1 AND generation=? AND status='current')")
+                .bind(id).bind(decision.path.as_str()).bind(i64::try_from(decision.generation)?).fetch_optional(&mut *tx).await?;
+            let Some(size) = size else {
+                return Ok(false);
+            };
+            if let Some(replacement) = decision.replacement {
+                let target = replacement.as_str();
+                let allowed: bool = QueryBuilder::<Sqlite>::new(format!(
+                    "SELECT EXISTS(SELECT 1 FROM ({RELINK_CANDIDATES}) WHERE path="
+                ))
+                .push_bind(target)
+                .push(" AND size_bytes=")
+                .push_bind(size)
+                .push(")")
+                .build_query_scalar()
+                .fetch_one(&mut *tx)
+                .await?;
+                if !allowed {
+                    return Ok(false);
+                }
+                sqlx::query("UPDATE tracks SET (title,artist,album_artist,album,genre,track_no,disc_no,year,release_date,original_release_date,composer,length_s,bpm,mtime) =
+                    (SELECT title,artist,album_artist,album,genre,track_no,disc_no,year,release_date,original_release_date,composer,length_s,bpm,mtime FROM available_tracks WHERE path=?) WHERE id=?")
+                    .bind(target).bind(id).execute(&mut *tx).await?;
+                sqlx::query("DELETE FROM tracks WHERE path=?")
+                    .bind(target)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("UPDATE tracks SET path=?,missing=0 WHERE id=?")
+                    .bind(target)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                sqlx::query("DELETE FROM tracks WHERE id=?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // One available row replaces another, or a missing row is forgotten.
+            sqlx::query("UPDATE library_state SET generation=generation+1 WHERE id=1")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(true)
+        })
+    }
+
     fn begin_reconciliation(&self) -> LibraryFuture<'_, LibraryStatus> {
         Box::pin(async move {
             self.begin_library_reconciliation()
@@ -863,7 +976,7 @@ impl LibraryMutationRepository for SqliteStorage {
         journal_id: &'a RecoveryJournalId,
         track_id: TrackId,
         source: &'a LibraryPath,
-        staged: &'a LibraryPath,
+        stage: (&'a LibraryPath, Option<[u8; 32]>),
         discovered: &'a DiscoveredTrack,
         original: &'a TrackOriginal,
     ) -> LibraryFuture<'a, LibraryTrackMutationCommit> {
@@ -874,7 +987,8 @@ impl LibraryMutationRepository for SqliteStorage {
                 &LibraryFileMutation::ConvertTrack {
                     track_id,
                     source: source.clone(),
-                    staged: staged.clone(),
+                    staged: stage.0.clone(),
+                    source_digest: stage.1,
                     destination: discovered.path.clone(),
                 },
                 source,
@@ -1502,13 +1616,13 @@ impl SqliteStorage {
         .await?;
 
         let source_prefix = format!("{}/", source.as_str());
-        let pattern = format!("{}%", escape_like(&source_prefix));
+
         let limit = i64::try_from(MAX_RECONCILIATION_TRACKS + 1)
             .map_err(|_| StorageError::InvalidLibraryState("folder mutation limit is invalid"))?;
         let rows = sqlx::query(
-            "SELECT path FROM tracks WHERE path LIKE ? ESCAPE '\\' ORDER BY id LIMIT ?",
+            "SELECT path FROM tracks WHERE substr(path,1,length(?)) = ? COLLATE BINARY ORDER BY id LIMIT ?",
         )
-        .bind(&pattern)
+        .bind(&source_prefix).bind(&source_prefix)
         .bind(limit)
         .fetch_all(&mut *transaction)
         .await?;
@@ -1535,11 +1649,12 @@ impl SqliteStorage {
             .map_err(|_| StorageError::InvalidLibraryState("folder mutation count is too large"))?;
         let updated = sqlx::query(
             "UPDATE tracks SET path = ? || substr(path, length(?) + 1) \
-             WHERE path LIKE ? ESCAPE '\\'",
+             WHERE substr(path,1,length(?)) = ? COLLATE BINARY",
         )
         .bind(destination.as_str())
         .bind(source.as_str())
-        .bind(pattern)
+        .bind(&source_prefix)
+        .bind(&source_prefix)
         .execute(&mut *transaction)
         .await?;
         if updated.rows_affected() != affected_tracks {
@@ -1576,11 +1691,13 @@ impl SqliteStorage {
         let mut transaction = self.pool.begin_with(BEGIN_WRITE).await?;
         validate_library_delete_journal(&mut transaction, journal_id, path).await?;
 
-        let prefix = escape_like(&format!("{}/", path.as_str()));
-        let result = sqlx::query("DELETE FROM tracks WHERE path LIKE ? ESCAPE '\\'")
-            .bind(format!("{prefix}%"))
-            .execute(&mut *transaction)
-            .await?;
+        let prefix = format!("{}/", path.as_str());
+        let result =
+            sqlx::query("DELETE FROM tracks WHERE substr(path,1,length(?)) = ? COLLATE BINARY")
+                .bind(&prefix)
+                .bind(&prefix)
+                .execute(&mut *transaction)
+                .await?;
         let affected_tracks = result.rows_affected();
         finish_library_index_mutation(
             &mut transaction,
@@ -1708,19 +1825,19 @@ impl SqliteStorage {
         let added = count_reconciliation_rows(
             &mut transaction,
             "SELECT COUNT(*) FROM temp.library_scan_stage AS staged \
-             LEFT JOIN tracks ON tracks.path = staged.path WHERE tracks.id IS NULL",
+             LEFT JOIN available_tracks AS tracks ON tracks.path = staged.path WHERE tracks.id IS NULL",
         )
         .await?;
         let updated = count_reconciliation_rows(&mut transaction, UPDATED_COUNT_SQL).await?;
         let matching = count_reconciliation_rows(
             &mut transaction,
             "SELECT COUNT(*) FROM temp.library_scan_stage AS staged \
-             JOIN tracks ON tracks.path = staged.path",
+             JOIN available_tracks AS tracks ON tracks.path = staged.path",
         )
         .await?;
         let removed = count_reconciliation_rows(
             &mut transaction,
-            "SELECT COUNT(*) FROM tracks WHERE NOT EXISTS (\
+            "SELECT COUNT(*) FROM tracks WHERE missing = 0 AND NOT EXISTS (\
                  SELECT 1 FROM temp.library_scan_stage AS staged WHERE staged.path = tracks.path\
              )",
         )
@@ -1735,7 +1852,7 @@ impl SqliteStorage {
             .execute(&mut *transaction)
             .await?;
         sqlx::query(
-            "DELETE FROM tracks WHERE NOT EXISTS (\
+            "UPDATE tracks SET missing = 1 WHERE missing = 0 AND NOT EXISTS (\
                  SELECT 1 FROM temp.library_scan_stage AS staged WHERE staged.path = tracks.path\
              )",
         )
@@ -1766,7 +1883,7 @@ impl SqliteStorage {
                 "reconciliation state changed during commit",
             ));
         }
-        let ids = sqlx::query_scalar::<_, i64>("SELECT id FROM tracks ORDER BY id")
+        let ids = sqlx::query_scalar::<_, i64>("SELECT id FROM available_tracks ORDER BY id")
             .fetch_all(&mut *transaction)
             .await?;
         let track_ids = ids
@@ -2722,6 +2839,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absence_preserves_owned_rows_and_relink_requires_review()
+    -> Result<(), Box<dyn Error + Send + Sync>> {
+        use music_application::library::MissingDecision;
+        let dir = tempdir()?;
+        let storage =
+            SqliteStorage::open(SqliteStorageOptions::new(dir.path().join("missing.db"))).await?;
+        let id = insert_track(&storage, "old.wav", "Old", "Artist").await?;
+        insert_track(&storage, "kept.m4a", "Other", "Artist").await?;
+        sqlx::raw_sql("INSERT INTO playlists(id,name,mode_id,automatic_rule_json,created_at,updated_at) VALUES(1,'A','a','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);
+            INSERT INTO playlist_items VALUES(1,0,1,CURRENT_TIMESTAMP),(1,1,2,CURRENT_TIMESTAMP);
+            INSERT INTO track_user_tags VALUES(1,'calm',CURRENT_TIMESTAMP);
+            INSERT INTO track_originals VALUES(2,'wav',789,456);
+            UPDATE tracks SET display_title='Custom' WHERE id=1;").execute(&storage.pool).await?;
+        let scan = async |files: Vec<DiscoveredTrack>| -> Result<(), Box<dyn Error + Send + Sync>> {
+            let state = storage.begin_reconciliation().await?;
+            storage
+                .commit_reconciliation(state.generation, files)
+                .await?;
+            Ok(())
+        };
+        scan(vec![]).await?;
+        assert!(storage.playback_catalog().await?.is_empty());
+        assert_eq!(storage.missing_tracks().await?.len(), 2);
+        let kept = discovered("kept.m4a", "Other", "Artist", 123, 456)?;
+        scan(vec![kept.clone()]).await?;
+        assert!(
+            storage
+                .track(TrackId::new(2)?)
+                .await?
+                .ok_or("lost track")?
+                .original
+                .is_some()
+        );
+        scan(vec![
+            kept,
+            discovered("new.wav", "New", "Artist", 123, 456)?,
+        ])
+        .await?;
+        let missing = storage.missing_tracks().await?;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].candidates, ["new.wav"]);
+        assert!(storage.track(TrackId::new(id)?).await?.is_none());
+        let decision = |generation| -> Result<MissingDecision, Box<dyn Error + Send + Sync>> {
+            Ok(MissingDecision {
+                id: TrackId::new(id)?,
+                path: LibraryPath::parse("old.wav")?,
+                generation,
+                replacement: Some(LibraryPath::parse("new.wav")?),
+            })
+        };
+        assert!(!storage.resolve_missing(decision(1)?).await?);
+        assert!(
+            storage
+                .resolve_missing(decision(storage.status().await?.generation.get())?)
+                .await?
+        );
+        let linked = storage
+            .track(TrackId::new(id)?)
+            .await?
+            .ok_or("not linked")?;
+        assert_eq!(linked.display_title, "Custom");
+        assert_eq!(linked.path.as_str(), "new.wav");
+        assert_eq!(storage.status().await?.discovered_tracks, 2);
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT tag FROM track_user_tags WHERE track_id=1")
+                .fetch_one(&storage.pool)
+                .await?,
+            "calm"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT track_id FROM playlist_items ORDER BY position")
+                .fetch_all(&storage.pool)
+                .await?,
+            [1, 2]
+        );
+        scan(vec![]).await?;
+        let mut forget = decision(storage.status().await?.generation.get())?;
+        forget.path = LibraryPath::parse("new.wav")?;
+        forget.replacement = None;
+        assert!(storage.resolve_missing(forget).await?);
+        assert_eq!(storage.missing_tracks().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn journaled_folder_mutations_preserve_ids_and_update_the_index_atomically()
     -> Result<(), Box<dyn Error + Send + Sync>> {
         let directory = tempdir()?;
@@ -2731,8 +2933,7 @@ mod tests {
         .await?;
         let first_id = insert_track(&storage, "Öld_%/one.mp3", "One", "Artist").await?;
         let nested_id = insert_track(&storage, "Öld_%/Disc/two.mp3", "Two", "Artist").await?;
-        let unrelated_id =
-            insert_track(&storage, "Old_AX/untouched.mp3", "Other", "Artist").await?;
+        let unrelated_id = insert_track(&storage, "ÖLD_%/untouched.mp3", "Other", "Artist").await?;
 
         let rename = LibraryFileMutation::RenameFolder {
             source: LibraryPath::parse("Öld_%")?,
@@ -2771,11 +2972,11 @@ mod tests {
                 .ok_or("unrelated track disappeared")?
                 .path
                 .as_str(),
-            "Old_AX/untouched.mp3"
+            "ÖLD_%/untouched.mp3"
         );
 
         let mismatched_delete = LibraryFileMutation::DeleteFolder {
-            path: LibraryPath::parse("Old_AX")?,
+            path: LibraryPath::parse("ÖLD_%")?,
             recursive: true,
         };
         let mismatched_journal = applying_journal(&storage, &mismatched_delete).await?;
@@ -2805,6 +3006,10 @@ mod tests {
             RecoveryTransition::Applied(_)
         ));
 
+        sqlx::query("UPDATE tracks SET path='NéW_%/untouched.mp3' WHERE id=?")
+            .bind(unrelated_id)
+            .execute(&storage.pool)
+            .await?;
         let delete = LibraryFileMutation::DeleteFolder {
             path: LibraryPath::parse("Néw_%")?,
             recursive: true,
@@ -2921,6 +3126,7 @@ mod tests {
         let source = LibraryPath::parse("Album/song.flac")?;
         let staged = LibraryPath::parse("Album/.convert-1.partial")?;
         let conversion = LibraryFileMutation::ConvertTrack {
+            source_digest: None,
             track_id,
             source: source.clone(),
             staged: staged.clone(),
@@ -2929,7 +3135,13 @@ mod tests {
         let journal = applying_journal(&storage, &conversion).await?;
         let copy = discovered("Album/song.m4a", "Song", "Artist", 40, 789)?;
         let converted = LibraryMutationRepository::commit_track_conversion(
-            &storage, &journal, track_id, &source, &staged, &copy, &original,
+            &storage,
+            &journal,
+            track_id,
+            &source,
+            (&staged, None),
+            &copy,
+            &original,
         )
         .await?;
         assert_eq!(converted.track.path.as_str(), "Album/song.m4a");
@@ -2998,7 +3210,7 @@ mod tests {
             &reconversion,
             track_id,
             &source,
-            &staged,
+            (&staged, None),
             &copy,
             &original,
         )

@@ -506,7 +506,15 @@ impl LibraryCoordinator {
         applying: &RecoveryJournalEntry,
         mutation: LibraryFileMutation,
     ) -> Result<Option<LibraryFileMutationOutcome>, LibraryCoordinatorError> {
-        match self.effects.apply(&applying.id, mutation, true).await {
+        match apply_indexed(
+            self.repository.as_ref(),
+            self.effects.as_ref(),
+            &applying.id,
+            mutation,
+            true,
+        )
+        .await
+        {
             Ok(outcome) => Ok(Some(outcome)),
             Err(failure) if !failure.requires_recovery() => {
                 transition_applied(
@@ -536,10 +544,14 @@ impl LibraryCoordinator {
         mutation: &LibraryFileMutation,
         failure_operation: &'static str,
     ) -> Result<LibraryFileMutationOutcome, LibraryCoordinatorError> {
-        match self
-            .effects
-            .apply(&applying.id, mutation.clone(), false)
-            .await
+        match apply_indexed(
+            self.repository.as_ref(),
+            self.effects.as_ref(),
+            &applying.id,
+            mutation.clone(),
+            false,
+        )
+        .await
         {
             Ok(outcome) => Ok(outcome),
             Err(failure) => {

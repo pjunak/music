@@ -90,6 +90,7 @@ pub enum LibraryFileMutation {
     /// Keeps `source` under the originals root at the same path and publishes the
     /// already encoded `staged` file at `destination` in its place.
     ConvertTrack {
+        source_digest: Option<[u8; 32]>,
         track_id: TrackId,
         source: LibraryPath,
         staged: LibraryPath,
@@ -165,16 +166,23 @@ impl LibraryFileMutation {
                 "replace_existing": replace_existing,
             }),
             Self::ConvertTrack {
+                source_digest,
                 track_id,
                 source,
                 staged,
                 destination,
-            } => json!({
-                "track_id": track_id.get(),
-                "source": source.as_str(),
-                "staged": staged.as_str(),
-                "destination": destination.as_str(),
-            }),
+            } => {
+                let mut plan = json!({
+                    "track_id": track_id.get(),
+                    "source": source.as_str(),
+                    "staged": staged.as_str(),
+                    "destination": destination.as_str(),
+                });
+                if let Some(value) = source_digest {
+                    plan["source_digest"] = json!(value);
+                }
+                plan
+            }
             Self::RestoreTrack {
                 track_id,
                 path,
@@ -236,6 +244,12 @@ impl LibraryFileMutation {
                     .ok_or(LibraryMutationValidationError::InvalidJournalPlan)?,
             }),
             "convert_track" => Ok(Self::ConvertTrack {
+                source_digest: entry
+                    .plan
+                    .get("source_digest")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|_| LibraryMutationValidationError::InvalidJournalPlan)?,
                 track_id: parse_track_id(&entry.plan)?,
                 source: parse_path(&entry.plan, "source")?,
                 staged: parse_path(&entry.plan, "staged")?,
@@ -331,6 +345,7 @@ pub trait LibraryMutationEffects: std::fmt::Debug + Send + Sync {
         &'a self,
         journal_id: &'a RecoveryJournalId,
         mutation: LibraryFileMutation,
+        original: Option<LibraryPath>,
         replay: bool,
     ) -> LibraryMutationFuture<'a>;
 }
@@ -501,6 +516,7 @@ mod tests {
                 replace_existing: true,
             },
             LibraryFileMutation::ConvertTrack {
+                source_digest: Some([3; 32]),
                 track_id: TrackId::new(17)?,
                 source: LibraryPath::parse("New/track.flac")?,
                 staged: LibraryPath::parse("New/.convert-1234.partial")?,

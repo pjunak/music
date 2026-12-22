@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 async fn snapshot(tx: &mut Transaction<'_, Sqlite>) -> Result<RejectionSnapshot, StorageError> {
     let rows = sqlx::query(AssertSqlSafe(format!(
-        "SELECT {TRACK_COLUMNS} FROM tracks ORDER BY path"
+        "SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks ORDER BY path"
     )))
     .fetch_all(&mut **tx)
     .await?;
@@ -396,6 +396,9 @@ mod tests {
         let storage = SqliteStorage::open(crate::SqliteStorageOptions::new(&path)).await?;
         seed(&storage).await?;
         // Build the exact previous schema in this disposable fixture database.
+        sqlx::raw_sql("DROP VIEW available_tracks; ALTER TABLE tracks DROP COLUMN missing;")
+            .execute(&storage.pool)
+            .await?;
         sqlx::query("DROP TABLE cleanup_rejections")
             .execute(&storage.pool)
             .await?;

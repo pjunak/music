@@ -24,7 +24,8 @@ const VOCABULARY_KEY: &str = "library";
 impl AssistantRepository for SqliteStorage {
     fn tracks(&self) -> AssistantFuture<'_, Vec<AssistantTrackEvidence>> {
         Box::pin(async move {
-            let query = format!("SELECT {TRACK_COLUMNS} FROM tracks ORDER BY id");
+            let query =
+                format!("SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks ORDER BY id");
             let rows = sqlx::query(AssertSqlSafe(query))
                 .fetch_all(&self.pool)
                 .await
@@ -578,7 +579,8 @@ async fn existing_track_ids(
     if track_ids.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let mut query = QueryBuilder::<Sqlite>::new("SELECT id FROM tracks WHERE id IN (");
+    let mut query =
+        QueryBuilder::<Sqlite>::new("SELECT id FROM available_tracks AS tracks WHERE id IN (");
     let mut separated = query.separated(",");
     for track_id in track_ids {
         separated.push_bind(track_id);
@@ -651,7 +653,7 @@ async fn load_track(
     transaction: &mut Transaction<'_, Sqlite>,
     track_id: TrackId,
 ) -> Result<Option<music_domain::IndexedTrack>, AssistantDependencyErrorAlias> {
-    let query = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?");
+    let query = format!("SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id = ?");
     let row = sqlx::query(AssertSqlSafe(query))
         .bind(track_id.get())
         .fetch_optional(&mut **transaction)

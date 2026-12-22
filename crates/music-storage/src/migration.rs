@@ -106,6 +106,11 @@ pub(crate) const MIGRATIONS: &[(i64, &str, &str)] = &[
         "kept originals of converted tracks",
         include_str!("../migrations/0018_track_originals.sql"),
     ),
+    (
+        19,
+        "retain missing tracks",
+        include_str!("../migrations/0019_missing_tracks.sql"),
+    ),
 ];
 
 const BACKUP_KIND: &str = "pre-migration";

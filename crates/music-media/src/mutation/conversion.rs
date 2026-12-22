@@ -23,7 +23,25 @@ pub(super) struct ConversionRoots<'a> {
     pub(super) metadata: &'a MetadataAdapter,
 }
 
+/// Fingerprint only tracks being converted. Size and mtime can both survive replacement.
+pub fn conversion_digest(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    use std::io::Read;
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(hash.finalize().into())
+}
+
 pub(super) struct TrackConversion<'a> {
+    pub(super) source_digest: Option<[u8; 32]>,
     pub(super) track_id: TrackId,
     pub(super) source: &'a LibraryPath,
     pub(super) staged: &'a LibraryPath,
@@ -39,6 +57,7 @@ pub(super) fn apply_track_conversion(
     replay: bool,
 ) -> Result<LibraryFileMutationOutcome, FilesystemMutationError> {
     let TrackConversion {
+        source_digest,
         track_id,
         source,
         staged,
@@ -90,6 +109,16 @@ pub(super) fn apply_track_conversion(
         }
         if !same_path && upload_target_state(&destination_absolute)? != UploadTargetState::Missing {
             return Err(FilesystemMutationError::DestinationExists);
+        }
+        if let Some(expected) = source_digest
+            && conversion_digest(source_absolute).map_err(|source| {
+                FilesystemMutationError::SafeIo {
+                    operation: "verify conversion source",
+                    source,
+                }
+            })? != expected
+        {
+            return Err(FilesystemMutationError::ConversionSourceChanged);
         }
         if find_original(roots.originals, source)?.is_some() {
             return Err(FilesystemMutationError::DestinationExists);

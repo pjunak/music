@@ -89,6 +89,8 @@ pub(crate) fn library_router() -> OpenApiRouter<HttpState> {
         .routes(routes!(delete_track))
         .routes(routes!(stream))
         .routes(routes!(cover))
+        .routes(routes!(missing_tracks))
+        .routes(routes!(resolve_missing))
         .routes(routes!(rescan))
 }
 
@@ -1688,6 +1690,94 @@ fn map_media_worker_error(error: BlockingMediaError) -> ApiError {
     ApiError::internal()
 }
 
+#[derive(Serialize, ToSchema)]
+struct MissingTrackOut {
+    id: i64,
+    path: String,
+    has_original: bool,
+    candidates: Vec<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+struct MissingTracksOut {
+    generation: u64,
+    tracks: Vec<MissingTrackOut>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct ResolveMissing {
+    id: i64,
+    path: String,
+    generation: u64,
+    action: MissingAction,
+}
+#[derive(Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+enum MissingAction {
+    Forget,
+    Relink(String),
+}
+
+#[utoipa::path(get,path="/library/missing",responses((status=200,description="Missing tracks",body=MissingTracksOut)),tag="library")]
+async fn missing_tracks(
+    State(state): State<HttpState>,
+    _operator: Operator,
+) -> Result<Json<MissingTracksOut>, ApiError> {
+    let library = library(&state)?;
+    let generation = library.coordinator.status().generation.get();
+    let tracks = library
+        .service
+        .missing_tracks()
+        .await
+        .map_err(|error| {
+            tracing::error!(error=%ErrorChain(error.as_ref()),"read missing tracks");
+            ApiError::internal()
+        })?
+        .into_iter()
+        .map(|t| MissingTrackOut {
+            id: t.id.get(),
+            path: t.path,
+            has_original: t.has_original,
+            candidates: t.candidates,
+        })
+        .collect();
+    Ok(Json(MissingTracksOut { generation, tracks }))
+}
+
+#[utoipa::path(post,path="/library/missing/resolve",request_body=ResolveMissing,responses((status=204,description="Resolved"),(status=409,description="Library changed")),tag="library")]
+async fn resolve_missing(
+    State(state): State<HttpState>,
+    _operator: Operator,
+    payload: Result<Json<ResolveMissing>, JsonRejection>,
+) -> Result<StatusCode, ApiError> {
+    let Json(request) = payload.map_err(|_| ApiError::validation())?;
+    let path = |value: &str| LibraryPath::parse(value).map_err(|_| ApiError::validation());
+    let decision = music_application::library::MissingDecision {
+        id: TrackId::new(request.id).map_err(|_| ApiError::validation())?,
+        path: path(&request.path)?,
+        generation: request.generation,
+        replacement: match request.action {
+            MissingAction::Forget => None,
+            MissingAction::Relink(value) => Some(path(&value)?),
+        },
+    };
+    if !library(&state)?
+        .coordinator
+        .resolve_missing(decision)
+        .await
+        .map_err(|error| {
+            tracing::error!(error=%ErrorChain(&error),"resolve missing track");
+            ApiError::internal()
+        })?
+    {
+        return Err(ApiError::conflict(
+            "This track or the library changed. Rescan and review the match again.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[utoipa::path(
     post,
     path = "/library/rescan",
@@ -1854,6 +1944,21 @@ fn map_multipart_error(error: MultipartError) -> ApiError {
 }
 
 fn map_upload_error(error: LibraryCoordinatorError) -> ApiError {
+    if let LibraryCoordinatorError::Mutation(failure) = &error {
+        match failure.code() {
+            "converted_upload_conflict" => {
+                return ApiError::conflict(
+                    "This track has a kept original. Choose Rename or restore the original first.",
+                );
+            }
+            "library_path_reserved" => {
+                return ApiError::conflict(
+                    "A missing track still owns this path. Restore it or review missing tracks first.",
+                );
+            }
+            _ => {}
+        }
+    }
     match error {
         LibraryCoordinatorError::Mutation(failure) => match failure.kind() {
             LibraryMutationFailureKind::NotFound => {

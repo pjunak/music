@@ -111,10 +111,12 @@ async fn apply_import(
                 "mode import track id is invalid",
             ));
         }
-        let exists = sqlx::query_scalar::<_, i64>("SELECT 1 FROM tracks WHERE id = ? LIMIT 1")
-            .bind(track_id)
-            .fetch_optional(&mut *transaction)
-            .await?;
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT 1 FROM available_tracks AS tracks WHERE id = ? LIMIT 1",
+        )
+        .bind(track_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
         if exists.is_none() {
             return Err(StorageError::InvalidLibraryState(
                 "mode import track does not exist",

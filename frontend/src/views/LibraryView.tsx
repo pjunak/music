@@ -21,6 +21,7 @@ import { RouteSpinner } from "@/shell/routeGuards";
 
 import type { Root } from "./library/shared";
 import { followConversion } from "./library/conversion";
+import { MissingTracks } from "./library/MissingTracks";
 import { MusicWorkspace } from "./library/MusicWorkspace";
 import { SfxBrowser } from "./library/SfxBrowser";
 
@@ -146,6 +147,9 @@ export function LibraryView() {
         {root === "music" ? (
           <ConvertLibraryButton onFinished={() => setRefreshKey((k) => k + 1)} />
         ) : null}
+        {root === "music" ? (
+          <MissingTracks refreshKey={refreshKey} onChanged={() => setRefreshKey((k) => k + 1)} />
+        ) : null}
         <RescanButton root={root} onComplete={() => setRefreshKey((k) => k + 1)} />
       </header>
 
@@ -262,7 +266,7 @@ function RescanButton({
             const parts: string[] = [];
             if (r.added) parts.push(`+${r.added} added`);
             if (r.updated) parts.push(`${r.updated} updated`);
-            if (r.removed) parts.push(`-${r.removed} removed`);
+            if (r.removed) parts.push(`-${r.removed} missing`);
             toast.success("Rescan complete", parts.join(", ") || "No changes.");
             onComplete();
           } catch (e) {

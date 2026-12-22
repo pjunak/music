@@ -81,7 +81,8 @@ impl CleanupEnrichmentRepository for SqliteStorage {
             {
                 return Ok(false);
             }
-            let query = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?");
+            let query =
+                format!("SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id = ?");
             let row = sqlx::query(AssertSqlSafe(query))
                 .bind(record.track_id.get())
                 .fetch_optional(&mut *transaction)

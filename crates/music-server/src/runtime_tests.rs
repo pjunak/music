@@ -3965,6 +3965,21 @@ async fn converted_uploads_stream_light_copies_and_restore_their_originals()
     assert!(!music.join("song.wav").exists());
     assert_eq!(std::fs::read(originals.join("song.wav"))?, wav);
 
+    let stream_before = std::fs::read(music.join("song.m4a"))?;
+    let (content_type, body) = multipart_upload(&[("song.m4a", &wav)]);
+    let rejected = router
+        .clone()
+        .oneshot(
+            Request::post("/api/library/upload?dest=Uploads&conflict=overwrite")
+                .header("cookie", &cookie)
+                .header("content-type", &content_type)
+                .body(Body::from(body))?,
+        )
+        .await?;
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(music.join("song.m4a"))?, stream_before);
+    assert_eq!(std::fs::read(originals.join("song.wav"))?, wav);
+
     let stream = |query: &'static str| {
         let router = router.clone();
         async move {

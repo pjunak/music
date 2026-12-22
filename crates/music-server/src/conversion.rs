@@ -66,13 +66,20 @@ impl LibraryConversionJobHandler {
             .execute(move || encode_beside(&root, &encoder, &source, &stage))
             .await
             .map_err(|error| error.to_string())?;
-        match encoded {
-            Ok(StreamingAssessment::Worthwhile) => {}
-            Ok(StreamingAssessment::AlreadyLight) => return Ok(TrackConversion::AlreadyLight),
-            Ok(StreamingAssessment::Unsupported) => return Ok(TrackConversion::Unsupported),
+        let digest = match encoded {
+            Ok((StreamingAssessment::Worthwhile, Some(digest))) => digest,
+            Ok((StreamingAssessment::Worthwhile, None)) => {
+                return Err("conversion source was not verified".into());
+            }
+            Ok((StreamingAssessment::AlreadyLight, _)) => return Ok(TrackConversion::AlreadyLight),
+            Ok((StreamingAssessment::Unsupported, _)) => return Ok(TrackConversion::Unsupported),
             Err(reason) => return Err(reason),
-        }
-        match self.coordinator.convert_track(track.id, staged).await {
+        };
+        match self
+            .coordinator
+            .convert_track(track.id, track.path.clone(), digest, staged)
+            .await
+        {
             Ok(converted) => Ok(TrackConversion::Converted {
                 saved_bytes: i64::try_from(track.size_bytes)
                     .unwrap_or(i64::MAX)
@@ -106,7 +113,7 @@ fn encode_beside(
     encoder: &StreamingEncoder,
     source: &LibraryPath,
     staged: &LibraryPath,
-) -> Result<StreamingAssessment, String> {
+) -> Result<(StreamingAssessment, Option<[u8; 32]>), String> {
     let source = root
         .resolve_existing_file_for_mutation(source)
         .map_err(|error| rooted_reason(&error))?;
@@ -114,7 +121,7 @@ fn encode_beside(
         .assess(&source)
         .map_err(|error| metadata_reason(&error))?;
     if assessment != StreamingAssessment::Worthwhile {
-        return Ok(assessment);
+        return Ok((assessment, None));
     }
     let staged = root
         .resolve_for_creation(staged)
@@ -125,6 +132,8 @@ fn encode_beside(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err("a previous encoding could not be removed".to_owned()),
     }
+    let digest = music_media::conversion_digest(&source)
+        .map_err(|_| "could not read conversion source".to_owned())?;
     encoder
         .encode(&source, &staged)
         .map_err(|error| metadata_reason(&error))?;
@@ -132,9 +141,9 @@ fn encode_beside(
     let size = |path: &std::path::Path| std::fs::metadata(path).map(|facts| facts.len()).ok();
     if size(&staged) >= size(&source) {
         let _ = std::fs::remove_file(&staged);
-        return Ok(StreamingAssessment::AlreadyLight);
+        return Ok((StreamingAssessment::AlreadyLight, None));
     }
-    Ok(assessment)
+    Ok((assessment, Some(digest)))
 }
 
 fn conversion_stage_path(path: &LibraryPath, track_id: TrackId) -> Result<LibraryPath, String> {

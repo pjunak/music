@@ -179,8 +179,26 @@ impl Display for LibraryQueryError {
 
 impl Error for LibraryQueryError {}
 
+#[derive(Debug)]
+pub struct MissingTrack {
+    pub id: TrackId,
+    pub path: String,
+    pub has_original: bool,
+    pub candidates: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct MissingDecision {
+    pub id: TrackId,
+    pub path: LibraryPath,
+    pub generation: u64,
+    pub replacement: Option<LibraryPath>,
+}
+
 pub trait LibraryRepository: std::fmt::Debug + Send + Sync {
     fn status(&self) -> LibraryFuture<'_, LibraryStatus>;
+
+    fn missing_tracks(&self) -> LibraryFuture<'_, Vec<MissingTrack>>;
 
     fn all_tracks(&self) -> LibraryFuture<'_, Vec<IndexedTrack>>;
 
@@ -211,6 +229,10 @@ pub trait LibraryRepository: std::fmt::Debug + Send + Sync {
 }
 
 pub trait LibraryMutationRepository: LibraryRepository + RecoveryJournalRepository {
+    fn resolve_missing(&self, decision: MissingDecision) -> LibraryFuture<'_, bool>;
+
+    fn reserved_path<'a>(&'a self, path: &'a LibraryPath, folder: bool) -> LibraryFuture<'a, bool>;
+
     fn begin_reconciliation(&self) -> LibraryFuture<'_, LibraryStatus>;
 
     fn commit_reconciliation(
@@ -268,7 +290,7 @@ pub trait LibraryMutationRepository: LibraryRepository + RecoveryJournalReposito
         journal_id: &'a crate::recovery::RecoveryJournalId,
         track_id: TrackId,
         source: &'a LibraryPath,
-        staged: &'a LibraryPath,
+        stage: (&'a LibraryPath, Option<[u8; 32]>),
         discovered: &'a DiscoveredTrack,
         original: &'a TrackOriginal,
     ) -> LibraryFuture<'a, LibraryTrackMutationCommit>;
@@ -515,6 +537,20 @@ impl LibraryCoordinatorHandle {
         self.status.clone()
     }
 
+    pub async fn resolve_missing(
+        &self,
+        decision: MissingDecision,
+    ) -> Result<bool, LibraryCoordinatorError> {
+        let (reply, response) = oneshot::channel();
+        self.commands
+            .send(LibraryCommand::ResolveMissing { decision, reply })
+            .await
+            .map_err(|_| LibraryCoordinatorError::Unavailable)?;
+        response
+            .await
+            .map_err(|_| LibraryCoordinatorError::Unavailable)?
+    }
+
     pub async fn reconcile(&self) -> Result<ReconciliationSummary, LibraryCoordinatorError> {
         let (reply, response) = oneshot::channel();
         self.commands
@@ -706,11 +742,15 @@ impl LibraryCoordinatorHandle {
     pub async fn convert_track(
         &self,
         track_id: TrackId,
+        expected_source: LibraryPath,
+        source_digest: [u8; 32],
         staged: LibraryPath,
     ) -> Result<IndexedTrack, LibraryCoordinatorError> {
         let (reply, response) = oneshot::channel();
         self.commands
             .send(LibraryCommand::ConvertTrack {
+                expected_source,
+                source_digest,
                 track_id,
                 staged,
                 reply,
@@ -866,6 +906,10 @@ pub async fn start_library_coordinator(
 
 #[derive(Debug)]
 enum LibraryCommand {
+    ResolveMissing {
+        decision: MissingDecision,
+        reply: oneshot::Sender<Result<bool, LibraryCoordinatorError>>,
+    },
     Reconcile {
         reply: Option<oneshot::Sender<Result<ReconciliationSummary, LibraryCoordinatorError>>>,
     },
@@ -907,6 +951,8 @@ enum LibraryCommand {
     },
     ConvertTrack {
         track_id: TrackId,
+        expected_source: LibraryPath,
+        source_digest: [u8; 32],
         staged: LibraryPath,
         reply: oneshot::Sender<Result<IndexedTrack, LibraryCoordinatorError>>,
     },
@@ -960,6 +1006,17 @@ impl LibraryCoordinator {
                         return Ok(());
                     };
                     match command {
+                        LibraryCommand::ResolveMissing { decision, reply } => {
+                            let result = async {
+                                let changed = self.repository.resolve_missing(decision).await
+                                    .map_err(|source| dependency("resolve a missing track", source))?;
+                                if changed {
+                                    self.publish_current_catalog().await?;
+                                }
+                                Ok(changed)
+                            }.await;
+                            let _ = reply.send(result);
+                        }
                         LibraryCommand::Reconcile { reply } => {
                             let result = self.reconcile_once(cancellation.clone()).await;
                             if let Some(reply) = reply {
@@ -1022,11 +1079,11 @@ impl LibraryCoordinator {
                             let _ = reply.send(result);
                         }
                         LibraryCommand::ConvertTrack {
-                            track_id,
+                            expected_source, source_digest, track_id,
                             staged,
                             reply,
                         } => {
-                            let result = self.convert_track_once(track_id, staged).await;
+                            let result = self.convert_track_once(track_id, expected_source, source_digest, staged).await;
                             let _ = reply.send(result);
                         }
                         LibraryCommand::RestoreTracks { track_ids, reply } => {
@@ -1086,10 +1143,14 @@ impl LibraryCoordinator {
                 .await
                 .map_err(|source| dependency("start a library mutation journal", source))?,
         )?;
-        let outcome = match self
-            .effects
-            .apply(&applying.id, mutation.clone(), false)
-            .await
+        let outcome = match apply_indexed(
+            self.repository.as_ref(),
+            self.effects.as_ref(),
+            &applying.id,
+            mutation.clone(),
+            false,
+        )
+        .await
         {
             Ok(outcome) => outcome,
             Err(failure) => {
@@ -1445,9 +1506,13 @@ impl LibraryCoordinator {
     async fn convert_track_once(
         &self,
         track_id: TrackId,
+        expected_source: LibraryPath,
+        source_digest: [u8; 32],
         staged: LibraryPath,
     ) -> Result<IndexedTrack, LibraryCoordinatorError> {
-        let result = self.convert_staged_track(track_id, &staged).await;
+        let result = self
+            .convert_staged_track(track_id, expected_source, source_digest, &staged)
+            .await;
         if result
             .as_ref()
             .is_err_and(|error| !mutation_error_requires_recovery(error))
@@ -1460,6 +1525,8 @@ impl LibraryCoordinator {
     async fn convert_staged_track(
         &self,
         track_id: TrackId,
+        expected_source: LibraryPath,
+        source_digest: [u8; 32],
         staged: &LibraryPath,
     ) -> Result<IndexedTrack, LibraryCoordinatorError> {
         let track = self
@@ -1468,6 +1535,9 @@ impl LibraryCoordinator {
             .await
             .map_err(|source| dependency("load a track for conversion", source))?
             .ok_or(LibraryCoordinatorError::TrackNotFound { track_id })?;
+        if track.path != expected_source {
+            return Err(LibraryCoordinatorError::TrackNotFound { track_id });
+        }
         if track.original.is_some() {
             return Err(LibraryCoordinatorError::TrackAlreadyConverted { track_id });
         }
@@ -1476,6 +1546,7 @@ impl LibraryCoordinator {
             .with_extension(CONVERTED_TRACK_EXTENSION)
             .map_err(|source| dependency("derive the converted track path", Box::new(source)))?;
         let mutation = LibraryFileMutation::ConvertTrack {
+            source_digest: Some(source_digest),
             track_id,
             source: track.path,
             staged: staged.clone(),
@@ -1661,6 +1732,96 @@ fn mutation_error_requires_recovery(error: &LibraryCoordinatorError) -> bool {
     }
 }
 
+// The journal identifies the track. Its old row and original link remain
+// authoritative until the same transaction commits the journal and the index.
+// Resolve through that row on both normal execution and crash recovery.
+async fn apply_indexed<R: LibraryMutationRepository + ?Sized>(
+    repo: &R,
+    effects: &dyn LibraryMutationEffects,
+    id: &crate::recovery::RecoveryJournalId,
+    mutation: LibraryFileMutation,
+    replay: bool,
+) -> Result<LibraryFileMutationOutcome, LibraryMutationFailure> {
+    let conflict = |code| {
+        LibraryMutationFailure::without_recovery(
+            LibraryMutationFailureKind::Conflict,
+            code,
+            "indexed file ownership conflict".into(),
+        )
+    };
+    let read_error = |source| {
+        LibraryMutationFailure::new(
+            LibraryMutationFailureKind::Io,
+            "library_lookup_failed",
+            source,
+        )
+    };
+    let reserved = async |path: &LibraryPath, folder| -> Result<(), LibraryMutationFailure> {
+        if repo.reserved_path(path, folder).await.map_err(read_error)? {
+            return Err(conflict("library_path_reserved"));
+        }
+        Ok(())
+    };
+    let original = match &mutation {
+        LibraryFileMutation::MoveTrack {
+            track_id,
+            source: path,
+            ..
+        }
+        | LibraryFileMutation::DeleteTrack { track_id, path }
+        | LibraryFileMutation::UpdateTrackMetadata { track_id, path, .. } => {
+            if let LibraryFileMutation::MoveTrack { destination, .. } = &mutation {
+                reserved(destination, false).await?;
+            }
+            let track = repo
+                .track(*track_id)
+                .await
+                .map_err(read_error)?
+                .filter(|t| t.path == *path)
+                .ok_or_else(|| conflict("library_track_changed"))?;
+            match track.original {
+                Some(_) => Some(
+                    track
+                        .original_path()
+                        .ok_or_else(|| conflict("invalid_original_path"))?,
+                ),
+                None => None,
+            }
+        }
+        LibraryFileMutation::PublishUpload { destination, .. } => {
+            reserved(destination, false).await?;
+            if repo
+                .track_by_path(destination)
+                .await
+                .map_err(read_error)?
+                .is_some_and(|t| t.original.is_some())
+            {
+                return Err(conflict("converted_upload_conflict"));
+            }
+            None
+        }
+        LibraryFileMutation::DeleteFolder { path, .. } => {
+            reserved(path, true).await?;
+            None
+        }
+        LibraryFileMutation::RenameFolder {
+            source,
+            destination,
+        } => {
+            reserved(source, true).await?;
+            reserved(destination, true).await?;
+            None
+        }
+        LibraryFileMutation::ConvertTrack { destination, .. }
+        | LibraryFileMutation::RestoreTrack { destination, .. } => {
+            reserved(destination, false).await?;
+            None
+        }
+        LibraryFileMutation::CreateFolder { .. } => None,
+    };
+    effects.apply(id, mutation, original, replay).await
+}
+
 async fn recover_library_mutations<R>(
     repository: &R,
     effects: &dyn LibraryMutationEffects,
@@ -1693,26 +1854,27 @@ where
             | RecoveryState::RolledBack
             | RecoveryState::Failed => return Err(LibraryCoordinatorError::RecoveryConflict),
         };
-        let outcome = match effects.apply(&applying.id, mutation.clone(), true).await {
-            Ok(outcome) => outcome,
-            Err(failure) if !failure.requires_recovery() => {
-                transition_applied(
-                    repository
-                        .transition_recovery_journal(
-                            &applying.id,
-                            RecoveryState::Applying,
-                            RecoveryState::Failed,
-                            json!({"error_code": failure.code()}),
-                        )
-                        .await
-                        .map_err(|source| {
-                            dependency("record a failed recovered library mutation", source)
-                        })?,
-                )?;
-                continue;
-            }
-            Err(failure) => return Err(LibraryCoordinatorError::Mutation(failure)),
-        };
+        let outcome =
+            match apply_indexed(repository, effects, &applying.id, mutation.clone(), true).await {
+                Ok(outcome) => outcome,
+                Err(failure) if !failure.requires_recovery() => {
+                    transition_applied(
+                        repository
+                            .transition_recovery_journal(
+                                &applying.id,
+                                RecoveryState::Applying,
+                                RecoveryState::Failed,
+                                json!({"error_code": failure.code()}),
+                            )
+                            .await
+                            .map_err(|source| {
+                                dependency("record a failed recovered library mutation", source)
+                            })?,
+                    )?;
+                    continue;
+                }
+                Err(failure) => return Err(LibraryCoordinatorError::Mutation(failure)),
+            };
         commit_applied_library_mutation(repository, &applying, &mutation, outcome).await?;
     }
     Ok(())
@@ -1915,6 +2077,7 @@ where
         }
         (
             LibraryFileMutation::ConvertTrack {
+                source_digest,
                 track_id,
                 source,
                 staged,
@@ -1927,7 +2090,14 @@ where
             },
         ) if track_id == &converted_id && destination == &track.path => {
             let commit = repository
-                .commit_track_conversion(&journal.id, *track_id, source, staged, &track, &original)
+                .commit_track_conversion(
+                    &journal.id,
+                    *track_id,
+                    source,
+                    (staged, *source_digest),
+                    &track,
+                    &original,
+                )
                 .await
                 .map_err(|source| dependency("commit a track conversion", source))?;
             Ok((
@@ -2004,6 +2174,10 @@ impl LibraryService {
 
     pub async fn catalog_track_ids(&self) -> Result<Vec<TrackId>, LibraryDependencyError> {
         self.repository.catalog_track_ids().await
+    }
+
+    pub async fn missing_tracks(&self) -> Result<Vec<MissingTrack>, LibraryDependencyError> {
+        self.repository.missing_tracks().await
     }
 
     pub async fn all_tracks(&self) -> Result<Vec<IndexedTrack>, LibraryDependencyError> {

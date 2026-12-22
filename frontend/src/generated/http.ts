@@ -879,6 +879,22 @@ export type ManualTagUsage = {
   track_count: number;
 };
 
+export type MissingAction = "forget" | {
+  relink: string;
+};
+
+export type MissingTrackOut = {
+  candidates: string[];
+  has_original: boolean;
+  id: number;
+  path: string;
+};
+
+export type MissingTracksOut = {
+  generation: number;
+  tracks: MissingTrackOut[];
+};
+
 export type ModeDetail = {
   cues: Record<string, CueSpec>;
   default_crossfade_ms: number;
@@ -1386,6 +1402,13 @@ export type RescanResult = {
   removed: number;
   unchanged: number;
   updated: number;
+};
+
+export type ResolveMissing = {
+  action: MissingAction;
+  generation: number;
+  id: number;
+  path: string;
 };
 
 export type RevertJournalRequest = {

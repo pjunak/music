@@ -63,59 +63,6 @@ pub(super) fn find_original(
     Ok(found)
 }
 
-/// Like [`find_original`], but a replayed tag edit may have left the original
-/// only as that journal's hidden stage or backup copy, which names it.
-pub(super) fn find_original_for_tag_edit(
-    originals: &LibraryRoot,
-    path: &LibraryPath,
-    journal_id: &RecoveryJournalId,
-    replay: bool,
-) -> Result<Option<LibraryPath>, FilesystemMutationError> {
-    if let Some(original) = find_original(originals, path)? {
-        return Ok(Some(original));
-    }
-    if !replay {
-        return Ok(None);
-    }
-    let directory = match path.parent() {
-        Some(parent) => match originals.resolve_existing_directory(&parent) {
-            Ok(directory) => directory,
-            Err(error) if rooted_path_is_missing(&error) => return Ok(None),
-            Err(error) => return Err(FilesystemMutationError::RootedPath(error)),
-        },
-        None => originals.canonical_path().to_path_buf(),
-    };
-    let suffixes =
-        ["stage", "backup"].map(|role| format!(".{}.metadata-{role}", journal_id.as_str()));
-    let entries = std::fs::read_dir(&directory).map_err(|source| FilesystemMutationError::Io {
-        operation: "read kept originals folder",
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| FilesystemMutationError::Io {
-            operation: "read kept originals entry",
-            source,
-        })?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Some(hidden) = name.strip_prefix('.') else {
-            continue;
-        };
-        for suffix in &suffixes {
-            if let Some(original_name) = hidden.strip_suffix(suffix.as_str()) {
-                let candidate = sibling(path, original_name)?;
-                if candidate.file_stem() == path.file_stem()
-                    && is_supported_library_path(&candidate)
-                {
-                    return Ok(Some(candidate));
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// The original's facts as the index stores them.
 pub(super) fn original_facts(
     originals: &LibraryRoot,
@@ -151,13 +98,10 @@ pub(super) fn original_facts(
 /// replay after the original moved finds nothing left to move.
 pub(super) fn move_original(
     originals: &LibraryRoot,
-    source: &LibraryPath,
+    original: &LibraryPath,
     destination: &LibraryPath,
-    case_only: bool,
+    replay: bool,
 ) -> Result<(), FilesystemMutationError> {
-    let Some(original) = find_original(originals, source)? else {
-        return Ok(());
-    };
     let extension = Path::new(original.file_name())
         .extension()
         .and_then(|extension| extension.to_str())
@@ -165,12 +109,24 @@ pub(super) fn move_original(
     let target = destination
         .with_extension(extension)
         .map_err(|_| FilesystemMutationError::InvalidMutationPath)?;
-    if target == original {
+    if replay
+        && mutation_artifact_state(
+            &originals
+                .resolve_for_creation(original)
+                .map_err(FilesystemMutationError::RootedPath)?,
+        )? == MutationArtifactState::Missing
+    {
+        originals
+            .resolve_existing_file_for_mutation(&target)
+            .map_err(FilesystemMutationError::RootedPath)?;
         return Ok(());
     }
     let original_absolute = originals
-        .resolve_existing_file_for_mutation(&original)
+        .resolve_existing_file_for_mutation(original)
         .map_err(FilesystemMutationError::RootedPath)?;
+    if &target == original {
+        return Ok(());
+    }
     if let Some(parent) = target.parent() {
         originals
             .ensure_directory(&parent)
@@ -179,7 +135,10 @@ pub(super) fn move_original(
     let target_absolute = originals
         .resolve_for_creation(&target)
         .map_err(FilesystemMutationError::RootedPath)?;
-    if !case_only && mutation_artifact_state(&target_absolute)? != MutationArtifactState::Missing {
+    if mutation_artifact_state(&target_absolute)? != MutationArtifactState::Missing
+        && !(original.as_str().to_lowercase() == target.as_str().to_lowercase()
+            && super::files_share_identity(&original_absolute, &target_absolute)?)
+    {
         return Err(FilesystemMutationError::DestinationExists);
     }
     std::fs::rename(&original_absolute, &target_absolute).map_err(|source| {
@@ -193,13 +152,13 @@ pub(super) fn move_original(
 pub(super) fn delete_original(
     originals: &LibraryRoot,
     path: &LibraryPath,
+    replay: bool,
 ) -> Result<(), FilesystemMutationError> {
-    let Some(original) = find_original(originals, path)? else {
-        return Ok(());
+    let absolute = match originals.resolve_existing_file_for_mutation(path) {
+        Ok(value) => value,
+        Err(error) if replay && rooted_path_is_missing(&error) => return Ok(()),
+        Err(error) => return Err(FilesystemMutationError::RootedPath(error)),
     };
-    let absolute = originals
-        .resolve_existing_file_for_mutation(&original)
-        .map_err(FilesystemMutationError::RootedPath)?;
     std::fs::remove_file(absolute).map_err(|source| FilesystemMutationError::SafeIo {
         operation: "delete kept original",
         source,
@@ -233,7 +192,9 @@ pub(super) fn rename_original_folder(
     let destination_absolute = originals
         .resolve_for_creation(destination)
         .map_err(FilesystemMutationError::RootedPath)?;
-    if !case_only && path_exists(&destination_absolute)? {
+    if path_exists(&destination_absolute)?
+        && (!case_only || !super::files_share_identity(&source_absolute, &destination_absolute)?)
+    {
         return Err(FilesystemMutationError::DestinationExists);
     }
     std::fs::rename(&source_absolute, &destination_absolute).map_err(|source| {

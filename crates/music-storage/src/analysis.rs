@@ -143,7 +143,8 @@ impl LocalAnalysisRepository for SqliteStorage {
                         "metadata analysis profile is invalid",
                     )));
                 }
-                let query = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?");
+                let query =
+                    format!("SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id = ?");
                 let row = sqlx::query(AssertSqlSafe(query))
                     .bind(profile.track_id.get())
                     .fetch_optional(&mut *transaction)
@@ -627,7 +628,7 @@ async fn load_track(
     transaction: &mut Transaction<'_, Sqlite>,
     track_id: music_domain::TrackId,
 ) -> Result<Option<music_domain::IndexedTrack>, Box<dyn std::error::Error + Send + Sync>> {
-    let query = format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?");
+    let query = format!("SELECT {TRACK_COLUMNS} FROM available_tracks AS tracks WHERE id = ?");
     let row = sqlx::query(AssertSqlSafe(query))
         .bind(track_id.get())
         .fetch_optional(&mut **transaction)

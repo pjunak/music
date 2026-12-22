@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod conversion;
+pub use conversion::conversion_digest;
 mod originals;
 
 use conversion::{ConversionRoots, TrackConversion, apply_track_conversion, apply_track_restore};
@@ -63,6 +64,7 @@ impl FilesystemLibraryMutations {
         &self,
         journal_id: &RecoveryJournalId,
         mutation: LibraryFileMutation,
+        original: Option<music_domain::LibraryPath>,
         replay: bool,
     ) -> Result<LibraryFileMutationOutcome, FilesystemMutationError> {
         match mutation {
@@ -135,7 +137,10 @@ impl FilesystemLibraryMutations {
                     .resolve_for_creation(&destination)
                     .map_err(FilesystemMutationError::RootedPath)?;
                 match std::fs::symlink_metadata(&destination_absolute) {
-                    Ok(_) if !case_only => {
+                    Ok(_)
+                        if !case_only
+                            || !files_share_identity(&source_absolute, &destination_absolute)? =>
+                    {
                         return Err(FilesystemMutationError::DestinationExists);
                     }
                     Ok(_) => {}
@@ -239,7 +244,10 @@ impl FilesystemLibraryMutations {
                     .resolve_for_creation(&destination)
                     .map_err(FilesystemMutationError::RootedPath)?;
                 match std::fs::symlink_metadata(&destination_absolute) {
-                    Ok(_) if !case_only => {
+                    Ok(_)
+                        if !case_only
+                            || !files_share_identity(&source_absolute, &destination_absolute)? =>
+                    {
                         return Err(FilesystemMutationError::DestinationExists);
                     }
                     Ok(_) => {}
@@ -251,8 +259,13 @@ impl FilesystemLibraryMutations {
                         });
                     }
                 }
-                if let Some(originals) = &self.originals {
-                    originals::move_original(originals, &source, &destination, case_only)?;
+                if let Some(original) = original {
+                    originals::move_original(
+                        self.conversion_roots()?.originals,
+                        &original,
+                        &destination,
+                        replay,
+                    )?;
                 }
                 std::fs::rename(&source_absolute, &destination_absolute).map_err(|source| {
                     FilesystemMutationError::Io {
@@ -265,8 +278,12 @@ impl FilesystemLibraryMutations {
                 Ok(LibraryFileMutationOutcome::TrackMoved { track_id, track })
             }
             LibraryFileMutation::DeleteTrack { track_id, path } => {
-                if let Some(originals) = &self.originals {
-                    originals::delete_original(originals, &path)?;
+                if let Some(original) = original {
+                    originals::delete_original(
+                        self.conversion_roots()?.originals,
+                        &original,
+                        replay,
+                    )?;
                 }
                 let absolute = match self.root.resolve_existing_file_for_mutation(&path) {
                     Ok(path) => path,
@@ -285,7 +302,14 @@ impl FilesystemLibraryMutations {
                 track_id,
                 path,
                 patch,
-            } => self.apply_metadata_update(journal_id, track_id, path, &patch, replay),
+            } => self.apply_metadata_update(
+                journal_id,
+                track_id,
+                path,
+                &patch,
+                original.as_ref(),
+                replay,
+            ),
             LibraryFileMutation::PublishUpload {
                 staged,
                 destination,
@@ -298,6 +322,7 @@ impl FilesystemLibraryMutations {
                 replay,
             ),
             LibraryFileMutation::ConvertTrack {
+                source_digest,
                 track_id,
                 source,
                 staged,
@@ -306,6 +331,7 @@ impl FilesystemLibraryMutations {
                 &self.conversion_roots()?,
                 journal_id,
                 &TrackConversion {
+                    source_digest,
                     track_id,
                     source: &source,
                     staged: &staged,
@@ -334,6 +360,7 @@ impl FilesystemLibraryMutations {
         track_id: music_domain::TrackId,
         path: music_domain::LibraryPath,
         patch: &TrackMetadataPatch,
+        original: Option<&music_domain::LibraryPath>,
         replay: bool,
     ) -> Result<LibraryFileMutationOutcome, FilesystemMutationError> {
         if !patch.has_tag_changes() {
@@ -344,17 +371,12 @@ impl FilesystemLibraryMutations {
             });
         }
         // The original is edited first so a refused edit leaves both files alone.
-        let original = match &self.originals {
-            Some(originals) => {
-                match originals::find_original_for_tag_edit(originals, &path, journal_id, replay)? {
-                    Some(original) => {
-                        self.replace_file_tags(originals, journal_id, &original, patch, replay)?;
-                        Some(originals::original_facts(originals, &original)?)
-                    }
-                    None => None,
-                }
-            }
-            None => None,
+        let original = if let Some(original) = original {
+            let originals = self.conversion_roots()?.originals;
+            self.replace_file_tags(originals, journal_id, original, patch, replay)?;
+            Some(originals::original_facts(originals, original)?)
+        } else {
+            None
         };
         self.replace_file_tags(&self.root, journal_id, &path, patch, replay)?;
         let discovered = inspect_library_track(&self.root, &self.metadata, &path)
@@ -766,7 +788,7 @@ fn publish_replacing_upload(
 
 fn files_share_identity(left: &Path, right: &Path) -> Result<bool, FilesystemMutationError> {
     same_file::is_same_file(left, right).map_err(|source| FilesystemMutationError::Io {
-        operation: "compare staged and published upload identities",
+        operation: "compare filesystem identities",
         source,
     })
 }
@@ -948,13 +970,14 @@ impl LibraryMutationEffects for FilesystemLibraryMutations {
         &'a self,
         journal_id: &'a RecoveryJournalId,
         mutation: LibraryFileMutation,
+        original: Option<music_domain::LibraryPath>,
         replay: bool,
     ) -> LibraryMutationFuture<'a> {
         let effects = self.clone();
         let journal_id = journal_id.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                effects.apply_blocking(&journal_id, mutation, replay)
+                effects.apply_blocking(&journal_id, mutation, original, replay)
             })
             .await
             .map_err(|source| {
@@ -1018,6 +1041,7 @@ enum FilesystemMutationError {
     UploadRenameExhausted,
     ConversionUnavailable,
     ConversionStageMissing,
+    ConversionSourceChanged,
     TrackFileMissing,
     OriginalMissing,
     AmbiguousOriginal,
@@ -1049,6 +1073,9 @@ impl Display for FilesystemMutationError {
             Self::ConversionUnavailable => {
                 formatter.write_str("no originals folder is configured for conversion")
             }
+            Self::ConversionSourceChanged => {
+                formatter.write_str("source changed during conversion")
+            }
             Self::ConversionStageMissing => formatter.write_str("encoded track copy is missing"),
             Self::TrackFileMissing => formatter.write_str("library track file is missing"),
             Self::OriginalMissing => formatter.write_str("kept original file is missing"),
@@ -1077,6 +1104,7 @@ impl Error for FilesystemMutationError {
             | Self::UploadStageMissing
             | Self::UploadRenameExhausted
             | Self::ConversionUnavailable
+            | Self::ConversionSourceChanged
             | Self::ConversionStageMissing
             | Self::TrackFileMissing
             | Self::OriginalMissing
@@ -1211,6 +1239,11 @@ fn map_failure(error: FilesystemMutationError) -> LibraryMutationFailure {
             "track_conversion_unavailable",
             false,
         ),
+        FilesystemMutationError::ConversionSourceChanged => (
+            LibraryMutationFailureKind::Conflict,
+            "conversion_source_changed",
+            false,
+        ),
         FilesystemMutationError::ConversionStageMissing => (
             LibraryMutationFailureKind::NotFound,
             "conversion_stage_missing",
@@ -1274,6 +1307,7 @@ mod tests {
                 LibraryFileMutation::CreateFolder {
                     path: LibraryPath::parse("Old/Nested")?,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1285,6 +1319,7 @@ mod tests {
                     source: LibraryPath::parse("Old")?,
                     destination: LibraryPath::parse("Old/Nested/Moved")?,
                 },
+                None,
                 false,
             )
             .await
@@ -1298,6 +1333,7 @@ mod tests {
                     source: LibraryPath::parse("Old")?,
                     destination: LibraryPath::parse("Archive/New")?,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1309,6 +1345,7 @@ mod tests {
                     source: LibraryPath::parse("Old")?,
                     destination: LibraryPath::parse("Archive/New")?,
                 },
+                None,
                 true,
             )
             .await?;
@@ -1326,6 +1363,7 @@ mod tests {
                     path: LibraryPath::parse("Archive/New")?,
                     recursive: false,
                 },
+                None,
                 false,
             )
             .await
@@ -1339,6 +1377,7 @@ mod tests {
                     path: LibraryPath::parse("Archive/New")?,
                     recursive: true,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1350,6 +1389,7 @@ mod tests {
                 LibraryFileMutation::CreateFolder {
                     path: LibraryPath::parse("Case/Nested")?,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1360,6 +1400,7 @@ mod tests {
                     source: LibraryPath::parse("Case")?,
                     destination: LibraryPath::parse("case")?,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1371,6 +1412,7 @@ mod tests {
                     source: LibraryPath::parse("Case")?,
                     destination: LibraryPath::parse("case")?,
                 },
+                None,
                 true,
             )
             .await?;
@@ -1396,13 +1438,13 @@ mod tests {
             destination: LibraryPath::parse("Archive/renamed.mp3")?,
         };
         assert!(matches!(
-            effects.apply(&journal_id, mutation.clone(), false).await?,
+            effects.apply(&journal_id, mutation.clone(), None, false).await?,
             LibraryFileMutationOutcome::TrackMoved { track, .. }
                 if track.path.as_str() == "Archive/renamed.mp3"
         ));
         assert_eq!(std::fs::read(root.join("Archive/renamed.mp3"))?, b"fixture");
         assert!(matches!(
-            effects.apply(&journal_id, mutation, true).await?,
+            effects.apply(&journal_id, mutation, None, true).await?,
             LibraryFileMutationOutcome::TrackMoved { .. }
         ));
 
@@ -1413,6 +1455,7 @@ mod tests {
                     track_id,
                     path: LibraryPath::parse("Archive/renamed.mp3")?,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1425,6 +1468,7 @@ mod tests {
                         track_id,
                         path: LibraryPath::parse("Archive/renamed.mp3")?,
                     },
+                    None,
                     true,
                 )
                 .await?,
@@ -1439,6 +1483,7 @@ mod tests {
                     source: LibraryPath::parse("missing.mp3")?,
                     destination: LibraryPath::parse("elsewhere.mp3")?,
                 },
+                None,
                 false,
             )
             .await
@@ -1496,7 +1541,9 @@ mod tests {
             patch,
         };
 
-        let applied = effects.apply(&journal_id, mutation.clone(), false).await?;
+        let applied = effects
+            .apply(&journal_id, mutation.clone(), None, false)
+            .await?;
         assert!(matches!(
             applied,
             LibraryFileMutationOutcome::TrackMetadataUpdated {
@@ -1509,7 +1556,7 @@ mod tests {
             entry.is_ok_and(|entry| !entry.file_name().to_string_lossy().contains("metadata-"))
         }));
 
-        let replayed = effects.apply(&journal_id, mutation, true).await?;
+        let replayed = effects.apply(&journal_id, mutation, None, true).await?;
         assert!(matches!(
             replayed,
             LibraryFileMutationOutcome::TrackMetadataUpdated {
@@ -1528,6 +1575,7 @@ mod tests {
                     path: LibraryPath::parse("Album/song.wav")?,
                     patch: second_patch,
                 },
+                None,
                 false,
             )
             .await;
@@ -1563,6 +1611,7 @@ mod tests {
                     path: recovery_path,
                     patch: recovery_patch,
                 },
+                None,
                 true,
             )
             .await?;
@@ -1621,7 +1670,7 @@ mod tests {
             replace_existing: false,
         };
         assert!(matches!(
-            effects.apply(&first_id, first.clone(), false).await?,
+            effects.apply(&first_id, first.clone(), None, false).await?,
             LibraryFileMutationOutcome::UploadPublished {
                 discovered: Some(_),
                 ..
@@ -1630,7 +1679,7 @@ mod tests {
         assert!(!root.join(staged.as_str()).exists());
         assert!(root.join(requested.as_str()).is_file());
         assert!(matches!(
-            effects.apply(&first_id, first, true).await?,
+            effects.apply(&first_id, first, None, true).await?,
             LibraryFileMutationOutcome::UploadPublished { .. }
         ));
 
@@ -1655,6 +1704,7 @@ mod tests {
                     destination: renamed.clone(),
                     replace_existing,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1679,6 +1729,7 @@ mod tests {
                     destination: requested.clone(),
                     replace_existing: true,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1709,6 +1760,7 @@ mod tests {
                     destination: replay_target,
                     replace_existing: false,
                 },
+                None,
                 true,
             )
             .await?;
@@ -1779,12 +1831,70 @@ mod tests {
             staged: LibraryPath,
         ) -> Result<LibraryFileMutation, Box<dyn Error + Send + Sync>> {
             Ok(LibraryFileMutation::ConvertTrack {
+                source_digest: None,
                 track_id: TrackId::new(7)?,
                 source: LibraryPath::parse(format!("{folder}/song.wav"))?,
                 staged,
                 destination: LibraryPath::parse(format!("{folder}/song.m4a"))?,
             })
         }
+    }
+
+    #[tokio::test]
+    async fn conversion_rejects_replaced_bytes_and_unrelated_tracks_never_claim_originals()
+    -> Result<(), Box<dyn Error + Send + Sync>> {
+        let fixture = ConversionFixture::new()?;
+        let source = fixture.library.join("Album/song.wav");
+        let mut plan = fixture.conversion("Album", fixture.stage("Album")?)?;
+        if let LibraryFileMutation::ConvertTrack { source_digest, .. } = &mut plan {
+            *source_digest = Some(super::conversion_digest(&source)?);
+        }
+        let mut replacement = fixture.wav.clone();
+        let byte = replacement.last_mut().ok_or("empty fixture")?;
+        *byte ^= 1;
+        std::fs::write(&source, &replacement)?;
+        let error = fixture
+            .effects
+            .apply(&RecoveryJournalId::new(), plan, None, false)
+            .await
+            .err()
+            .ok_or("stale stage published")?;
+        assert_eq!(error.code(), "conversion_source_changed");
+        assert_eq!(std::fs::read(&source)?, replacement);
+        std::fs::create_dir_all(fixture.originals.join("Album"))?;
+        let kept = fixture.originals.join("Album/song.flac");
+        std::fs::write(&kept, &fixture.wav)?;
+        let track_id = TrackId::new(8)?;
+        let dest = LibraryPath::parse("Album/new.wav")?;
+        fixture
+            .effects
+            .apply(
+                &RecoveryJournalId::new(),
+                LibraryFileMutation::MoveTrack {
+                    track_id,
+                    source: LibraryPath::parse("Album/song.wav")?,
+                    destination: dest.clone(),
+                },
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(std::fs::read(&kept)?, fixture.wav);
+        std::fs::write(&source, &replacement)?;
+        fixture
+            .effects
+            .apply(
+                &RecoveryJournalId::new(),
+                LibraryFileMutation::DeleteTrack {
+                    track_id,
+                    path: LibraryPath::parse("Album/song.wav")?,
+                },
+                None,
+                false,
+            )
+            .await?;
+        assert_eq!(std::fs::read(kept)?, fixture.wav);
+        Ok(())
     }
 
     #[tokio::test]
@@ -1795,7 +1905,7 @@ mod tests {
         let journal_id = RecoveryJournalId::new();
         let conversion = fixture.conversion("Album", fixture.stage("Album")?)?;
         let converted = effects
-            .apply(&journal_id, conversion.clone(), false)
+            .apply(&journal_id, conversion.clone(), None, false)
             .await?;
         let LibraryFileMutationOutcome::TrackConverted {
             track, original, ..
@@ -1817,11 +1927,13 @@ mod tests {
         assert!(!fixture.library.join("Album/song.wav").exists());
         assert!(!fixture.library.join("Album/.convert-7.partial").exists());
         assert!(matches!(
-            effects.apply(&journal_id, conversion.clone(), true).await?,
+            effects
+                .apply(&journal_id, conversion.clone(), None, true)
+                .await?,
             LibraryFileMutationOutcome::TrackConverted { .. }
         ));
         let again = effects
-            .apply(&RecoveryJournalId::new(), conversion, false)
+            .apply(&RecoveryJournalId::new(), conversion, None, false)
             .await
             .err()
             .ok_or("a second conversion unexpectedly succeeded")?;
@@ -1835,6 +1947,7 @@ mod tests {
                     source: LibraryPath::parse("Album/song.m4a")?,
                     destination: LibraryPath::parse("Moved/renamed.m4a")?,
                 },
+                Some(LibraryPath::parse("Album/song.wav")?),
                 false,
             )
             .await?;
@@ -1851,6 +1964,7 @@ mod tests {
                     path: LibraryPath::parse("Moved/renamed.m4a")?,
                     patch,
                 },
+                Some(LibraryPath::parse("Moved/renamed.wav")?),
                 false,
             )
             .await?;
@@ -1879,6 +1993,7 @@ mod tests {
                     source: LibraryPath::parse("Moved")?,
                     destination: LibraryPath::parse("Archive/Moved")?,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1895,7 +2010,9 @@ mod tests {
             path: LibraryPath::parse("Archive/Moved/renamed.m4a")?,
             destination: LibraryPath::parse("Archive/Moved/renamed.wav")?,
         };
-        let restored = effects.apply(&restore_id, restore.clone(), false).await?;
+        let restored = effects
+            .apply(&restore_id, restore.clone(), None, false)
+            .await?;
         assert!(matches!(
             restored,
             LibraryFileMutationOutcome::TrackRestored { track, .. }
@@ -1905,11 +2022,13 @@ mod tests {
         assert!(!fixture.library.join("Archive/Moved/renamed.m4a").exists());
         assert!(!fixture.originals.join("Archive/Moved/renamed.wav").exists());
         assert!(matches!(
-            effects.apply(&restore_id, restore.clone(), true).await?,
+            effects
+                .apply(&restore_id, restore.clone(), None, true)
+                .await?,
             LibraryFileMutationOutcome::TrackRestored { .. }
         ));
         let missing = effects
-            .apply(&RecoveryJournalId::new(), restore, false)
+            .apply(&RecoveryJournalId::new(), restore, None, false)
             .await
             .err()
             .ok_or("restoring a restored track unexpectedly succeeded")?;
@@ -1921,11 +2040,13 @@ mod tests {
             .apply(
                 &RecoveryJournalId::new(),
                 LibraryFileMutation::ConvertTrack {
+                    source_digest: None,
                     track_id: TrackId::new(7)?,
                     source: LibraryPath::parse("Archive/Moved/renamed.wav")?,
                     staged,
                     destination: LibraryPath::parse("Archive/Moved/renamed.m4a")?,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1936,6 +2057,7 @@ mod tests {
                     track_id: TrackId::new(7)?,
                     path: LibraryPath::parse("Archive/Moved/renamed.m4a")?,
                 },
+                Some(LibraryPath::parse("Archive/Moved/renamed.wav")?),
                 false,
             )
             .await?;
@@ -1949,6 +2071,7 @@ mod tests {
                     path: LibraryPath::parse("Archive")?,
                     recursive: true,
                 },
+                None,
                 false,
             )
             .await?;
@@ -1978,7 +2101,7 @@ mod tests {
         let conversion = fixture.conversion("Album", fixture.stage("Album")?)?;
         let converted = fixture
             .effects
-            .apply(&RecoveryJournalId::new(), conversion, true)
+            .apply(&RecoveryJournalId::new(), conversion, None, true)
             .await?;
         assert!(matches!(
             converted,
@@ -2004,6 +2127,7 @@ mod tests {
             .apply(
                 &RecoveryJournalId::new(),
                 fixture.conversion("Album", LibraryPath::parse("Album/.convert-7.partial")?)?,
+                None,
                 false,
             )
             .await
@@ -2022,6 +2146,7 @@ mod tests {
             .apply(
                 &RecoveryJournalId::new(),
                 fixture.conversion("Album", fixture.stage("Album")?)?,
+                None,
                 false,
             )
             .await
@@ -2046,6 +2171,7 @@ mod tests {
             .apply(
                 &RecoveryJournalId::new(),
                 fixture.conversion("Album", LibraryPath::parse("Album/.convert-7.partial")?)?,
+                None,
                 true,
             )
             .await
@@ -2067,6 +2193,7 @@ mod tests {
             .apply(
                 &RecoveryJournalId::new(),
                 fixture.conversion("Album", fixture.stage("Album")?)?,
+                None,
                 false,
             )
             .await

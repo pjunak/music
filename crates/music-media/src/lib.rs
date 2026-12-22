@@ -34,7 +34,7 @@ pub use metadata::{
 };
 pub use mode_mutation::{FilesystemModeMutations, ModeFilesystemMutationError};
 pub use modes::FilesystemModeCatalogSource;
-pub use mutation::{FilesystemLibraryMutations, library_upload_target_exists};
+pub use mutation::{FilesystemLibraryMutations, conversion_digest, library_upload_target_exists};
 
 pub use path::{LibraryRoot, MediaRoot, RootedPathError, SfxRoot};
 pub use sfx::{FilesystemSfxEffects, is_supported_sfx_path, sfx_upload_target_exists};

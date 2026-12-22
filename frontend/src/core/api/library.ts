@@ -57,6 +57,9 @@ export type BulkRestoreResult = Http.BulkRestoreResult;
 export const LIBRARY_CONVERSION_JOB_KIND = "library_conversion";
 
 export const libraryApi = {
+  missing: () => api.get<Http.MissingTracksOut>("/api/library/missing"),
+  resolveMissing: (decision: Http.ResolveMissing) =>
+    api.post<void>("/api/library/missing/resolve", decision),
   getTrack: (id: number) => api.get<Track>(`/api/library/tracks/${id}`),
   search: (params: SearchParams = {}) => {
     const qs = new URLSearchParams();

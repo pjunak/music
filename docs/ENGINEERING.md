@@ -62,7 +62,11 @@ is selected using [the validation matrix](VALIDATION.md).
 - All paths under music or SFX roots pass through the existing normalization
   and containment helpers. Never use string-prefix or `..` substring checks.
 - A missing or empty media directory is valid and must return coherent empty
-  states.
+  states. A scan hides absent tracks from playback, search and counts. Keep
+  their IDs, playlist slots, user metadata and original associations. A rescan
+  restores matching paths. In Library, review same-size candidates explicitly
+  before relinking or forget an absent track. Never merge by size or mtime.
+  Return a converted stream to its old path and rescan before moving it in Music.
 - Moves, renames, deletes, uploads, and metadata edits happen only through
   explicit user actions. Conflict handling remains ask-first with `rename`,
   `overwrite`, and `skip` race-safe on the server.
@@ -91,7 +95,10 @@ is selected using [the validation matrix](VALIDATION.md).
   coordinator's journaled `convert_track` keeps the replaced file at the same
   relative path under the originals root and keeps the track ID. `track_originals`
   stores the original's extension, size and mtime; a missing row means the library
-  file is the original.
+  file is the original. Only the indexed association authorizes changes to
+  the kept file, including during recovery. Uploads cannot overwrite converted
+  tracks. Use Rename or restore the original first. Check the conversion source
+  against its pre-encode content digest before publishing the stream.
 - The original is part of the track. Track and folder moves, renames, deletes and
   tag edits (including cleanup and its reverts) apply to it in the same journaled
   mutation, before the library file where a refusal must leave both untouched.
