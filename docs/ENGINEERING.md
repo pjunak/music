@@ -148,6 +148,9 @@ is selected using [the validation matrix](VALIDATION.md).
 ## Modes, authoring, and effects
 
 - Playlists, soundboards, cues, and EQ presets belong to exactly one mode.
+  Playlist names used by cues and interrupts are exact within the mode. Refuse
+  new duplicates on create, rename and move. Existing duplicate references
+  resolve to the lowest playlist ID until the operator renames them.
 - Automatic playlists are a mode on the normal `Playlist` model, not a second playlist type. Keep
   `automatic-playlist/v1` local and deterministic, require an exact read-only preview before saving
   a rule, and materialize matches into ordinary ordered playlist items so existing playback clients

@@ -9,6 +9,7 @@ import { SectionHeader } from "@/components/SectionHeader";
 import { Switch } from "@/components/Switch";
 import { VolumeControl } from "@/components/VolumeControl";
 import { modesAdminApi, playlistsApi } from "@/core/api";
+import { playlistsByName } from "@/core/playlistNames";
 import { toast } from "@/core/toast";
 import type { InterruptSpec, ModeDetail, PlaylistMeta } from "@/core/types";
 import { wsClient } from "@/core/ws";
@@ -37,7 +38,7 @@ export function InterruptTemplatesEditor({
     void playlistsApi
       .list({ mode_id: modeId })
       .then((all) => {
-        if (!cancelled) setPlaylists(all);
+        if (!cancelled) setPlaylists(playlistsByName(all));
       })
       .catch(() => {
         if (!cancelled) setPlaylists([]);

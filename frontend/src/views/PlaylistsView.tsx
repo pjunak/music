@@ -18,6 +18,7 @@ import { NoModeEmpty } from "@/components/NoModeEmpty";
 import { TrackBrowser } from "@/components/TrackBrowser";
 import { libraryApi, modesApi, playlistsApi } from "@/core/api";
 import { selectActiveTrackId, usePlayerStore } from "@/core/playerStore";
+import { playlistsByName } from "@/core/playlistNames";
 import { toast } from "@/core/toast";
 import { trackTitle } from "@/core/trackDisplay";
 import type { ModeSummary, PlaylistMeta, Track, TrackInPlaylist } from "@/core/types";
@@ -49,7 +50,7 @@ export function PlaylistsView() {
       // on every list click.
       setSelected((sel) => {
         if (selectName !== undefined) {
-          return list.find((playlist) => playlist.name === selectName) ?? null;
+          return playlistsByName(list).find((playlist) => playlist.name === selectName) ?? null;
         }
         return sel === null
           ? null

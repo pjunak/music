@@ -13782,6 +13782,9 @@
             },
             "description": "Successful Response"
           },
+          "409": {
+            "description": "Playlist name already in use in this mode"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -13900,6 +13903,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "409": {
+            "description": "Playlist name already in use in this mode"
           },
           "422": {
             "content": {

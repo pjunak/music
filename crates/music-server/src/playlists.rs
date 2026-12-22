@@ -311,6 +311,7 @@ pub(crate) fn playlist_router() -> OpenApiRouter<HttpState> {
     path = "/playlists",
     request_body = PlaylistCreateRequest,
     responses(
+        (status = 409, description = "Playlist name already in use in this mode"),
         (status = 201, description = "Successful Response", body = PlaylistMetaResponse),
         (status = 422, description = "Validation Error", body = HttpValidationErrorBody)
     ),
@@ -396,6 +397,7 @@ async fn get_playlist(
     params(("playlist_id" = i128, Path)),
     request_body = PlaylistUpdateRequest,
     responses(
+        (status = 409, description = "Playlist name already in use in this mode"),
         (status = 200, description = "Successful Response", body = PlaylistMetaResponse),
         (status = 422, description = "Validation Error", body = HttpValidationErrorBody)
     ),
@@ -912,6 +914,9 @@ type AutomaticPlaylistRuleResponse = AutomaticPlaylistRuleRequest;
 
 fn map_playlist_error(error: PlaylistServiceError) -> ApiError {
     match error {
+        PlaylistServiceError::DuplicateName => {
+            ApiError::conflict("A playlist with that name already exists in this mode.")
+        }
         PlaylistServiceError::NotFound => ApiError::plain_not_found("playlist not found"),
         PlaylistServiceError::TrackNotFound => ApiError::plain_not_found("track not in library"),
         PlaylistServiceError::PositionOutOfRange => ApiError::bad_request("position out of range"),

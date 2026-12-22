@@ -4,7 +4,8 @@ use music_application::playlists::{
     AutomaticMaterialization, AutomaticPlaylistRule, AutomaticPlaylistSource, AutomaticSourceTrack,
     AutomaticTagSources, MAX_PLAYLIST_ITEMS, PatchValue, PlaylistCreate, PlaylistDependencyError,
     PlaylistFilter, PlaylistFuture, PlaylistItemRecord, PlaylistItems, PlaylistMutation,
-    PlaylistPatch, PlaylistRecord, PlaylistRepository, resolve_automatic_playlist,
+    PlaylistPatch, PlaylistRecord, PlaylistRepository, PlaylistServiceError, PlaylistWriteFuture,
+    resolve_automatic_playlist,
 };
 use music_domain::{IndexedTrack, TrackId};
 use sqlx::sqlite::SqliteRow;
@@ -20,8 +21,35 @@ const PLAYLIST_COLUMNS: &str = "id, name, mode_id, category, automatic_rule_json
     CAST(strftime('%s', created_at) AS INTEGER) AS created_at_unix_seconds, \
     CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds";
 
+// Scoped references in cues and interrupts use the exact playlist name.
+// Validate only new names so existing duplicates can be edited and repaired.
+async fn check_name(
+    tx: &mut Transaction<'_, Sqlite>,
+    mode_id: Option<&str>,
+    name: &str,
+) -> Result<(), PlaylistServiceError> {
+    let Some(mode_id) = mode_id else {
+        return Ok(());
+    };
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM playlists WHERE mode_id=? AND name=?)")
+            .bind(mode_id)
+            .bind(name)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(StorageError::from)
+            .map_err(box_storage)?;
+    if exists {
+        return Err(PlaylistServiceError::DuplicateName);
+    }
+    Ok(())
+}
+
 impl PlaylistRepository for SqliteStorage {
-    fn create<'a>(&'a self, request: &'a PlaylistCreate) -> PlaylistFuture<'a, PlaylistRecord> {
+    fn create<'a>(
+        &'a self,
+        request: &'a PlaylistCreate,
+    ) -> PlaylistWriteFuture<'a, PlaylistRecord> {
         Box::pin(async move {
             let _admission = self.write_gate.lock().await;
             let mut transaction = self
@@ -30,6 +58,7 @@ impl PlaylistRepository for SqliteStorage {
                 .await
                 .map_err(StorageError::from)
                 .map_err(box_storage)?;
+            check_name(&mut transaction, request.mode_id.as_deref(), &request.name).await?;
             let result = sqlx::query(
                 "INSERT INTO playlists (name, mode_id, category, automatic_rule_json, created_at, updated_at) \
                  VALUES (?, ?, ?, '', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
@@ -102,7 +131,7 @@ impl PlaylistRepository for SqliteStorage {
         &'a self,
         playlist_id: i64,
         patch: &'a PlaylistPatch,
-    ) -> PlaylistFuture<'a, Option<PlaylistRecord>> {
+    ) -> PlaylistWriteFuture<'a, Option<PlaylistRecord>> {
         Box::pin(async move {
             let _admission = self.write_gate.lock().await;
             let mut transaction = self
@@ -135,6 +164,14 @@ impl PlaylistRepository for SqliteStorage {
             }
             if let PatchValue::Set(category) = &patch.category {
                 playlist.category.clone_from(category);
+            }
+            if before.0 != playlist.name || before.1 != playlist.mode_id {
+                check_name(
+                    &mut transaction,
+                    playlist.mode_id.as_deref(),
+                    &playlist.name,
+                )
+                .await?;
             }
             if before
                 != (
@@ -770,6 +807,43 @@ mod tests {
         sqlx::query("INSERT INTO tracks (path, title, artist, album_artist, album, track_no, disc_no, year, genre, length_s, bpm, display_title, origin, size_bytes, mtime, added_at) VALUES ('a.mp3', 'A', '', '', '', NULL, NULL, NULL, '', 60.0, 90, 'A', '', 1, 1, CURRENT_TIMESTAMP), ('b.mp3', 'B', '', '', '', NULL, NULL, NULL, '', 60.0, 120, 'B', '', 1, 1, CURRENT_TIMESTAMP), ('c.mp3', 'C', '', '', '', NULL, NULL, NULL, '', 60.0, NULL, 'C', '', 1, 1, CURRENT_TIMESTAMP)")
             .execute(&storage.pool).await?;
         Ok((directory, storage))
+    }
+
+    #[tokio::test]
+    async fn playlist_references_remain_unique_within_a_mode()
+    -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (_directory, db) = storage().await?;
+        let named = |name: &str, mode: &str| PlaylistCreate {
+            name: name.into(),
+            mode_id: Some(mode.into()),
+            category: None,
+        };
+        let request = named("Intro", "one");
+        let (left, right) = tokio::join!(db.create(&request), db.create(&request));
+        assert!(matches!(
+            (&left, &right),
+            (Ok(_), Err(PlaylistServiceError::DuplicateName))
+                | (Err(PlaylistServiceError::DuplicateName), Ok(_))
+        ));
+        let other = db.create(&named("Intro", "two")).await?;
+        let patch = PlaylistPatch {
+            mode_id: PatchValue::Set("one".into()),
+            ..PlaylistPatch::default()
+        };
+        assert!(matches!(
+            db.update(other.id, &patch).await,
+            Err(PlaylistServiceError::DuplicateName)
+        ));
+        let track = db.create(&named("Other", "one")).await?;
+        let rename = PlaylistPatch {
+            name: PatchValue::Set("Intro".into()),
+            ..PlaylistPatch::default()
+        };
+        assert!(matches!(
+            db.update(track.id, &rename).await,
+            Err(PlaylistServiceError::DuplicateName)
+        ));
+        Ok(())
     }
 
     #[tokio::test]

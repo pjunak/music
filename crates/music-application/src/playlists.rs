@@ -19,6 +19,8 @@ pub const AUTOMATIC_PREVIEW_SCHEMA: &str = "automatic-playlist-preview/v1";
 pub const AUTOMATIC_APPLY_SCHEMA: &str = "automatic-playlist-apply/v1";
 pub const MAX_PLAYLIST_ITEMS: usize = 20_000;
 
+pub type PlaylistWriteFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, PlaylistServiceError>> + Send + 'a>>;
 pub type PlaylistDependencyError = Box<dyn Error + Send + Sync>;
 pub type PlaylistFuture<'a, T> =
     Pin<Box<dyn Future<Output = Result<T, PlaylistDependencyError>> + Send + 'a>>;
@@ -442,14 +444,15 @@ pub enum AutomaticMaterialization {
 }
 
 pub trait PlaylistRepository: std::fmt::Debug + Send + Sync {
-    fn create<'a>(&'a self, request: &'a PlaylistCreate) -> PlaylistFuture<'a, PlaylistRecord>;
+    fn create<'a>(&'a self, request: &'a PlaylistCreate)
+    -> PlaylistWriteFuture<'a, PlaylistRecord>;
     fn list<'a>(&'a self, filter: &'a PlaylistFilter) -> PlaylistFuture<'a, Vec<PlaylistRecord>>;
     fn get(&self, playlist_id: i64) -> PlaylistFuture<'_, Option<PlaylistRecord>>;
     fn update<'a>(
         &'a self,
         playlist_id: i64,
         patch: &'a PlaylistPatch,
-    ) -> PlaylistFuture<'a, Option<PlaylistRecord>>;
+    ) -> PlaylistWriteFuture<'a, Option<PlaylistRecord>>;
     fn delete(&self, playlist_id: i64) -> PlaylistFuture<'_, bool>;
     fn items(&self, playlist_id: i64) -> PlaylistFuture<'_, Option<PlaylistItems>>;
     fn add_track(
@@ -485,6 +488,7 @@ pub trait PlaylistRepository: std::fmt::Debug + Send + Sync {
 
 #[derive(Debug)]
 pub enum PlaylistServiceError {
+    DuplicateName,
     NotFound,
     TrackNotFound,
     PositionOutOfRange,
@@ -500,6 +504,9 @@ pub enum PlaylistServiceError {
 impl Display for PlaylistServiceError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateName => {
+                formatter.write_str("A playlist with that name already exists in this mode.")
+            }
             Self::NotFound => formatter.write_str("playlist not found"),
             Self::TrackNotFound => formatter.write_str("track not in library"),
             Self::PositionOutOfRange => formatter.write_str("playlist position out of range"),
@@ -553,7 +560,7 @@ impl PlaylistService {
         &self,
         request: &PlaylistCreate,
     ) -> Result<PlaylistRecord, PlaylistServiceError> {
-        self.repository.create(request).await.map_err(Into::into)
+        self.repository.create(request).await
     }
 
     pub async fn list(

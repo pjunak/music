@@ -9,6 +9,7 @@ import { XIcon } from "@/components/icons";
 import { VolumeControl } from "@/components/VolumeControl";
 import { modesAdminApi, modesApi, playlistsApi, presetsApi } from "@/core/api";
 import type { PresetManifest } from "@/core/api";
+import { playlistsByName } from "@/core/playlistNames";
 import { toast } from "@/core/toast";
 import type {
   Cue,
@@ -62,7 +63,7 @@ export function CueEditor({ modeId, cueId, breadcrumb }: Props) {
       .catch(() => setPresets([]));
     void playlistsApi
       .list({ mode_id: modeId })
-      .then(setPlaylists)
+      .then((all) => setPlaylists(playlistsByName(all)))
       .catch(() => setPlaylists([]));
   }, [modeId]);
 
