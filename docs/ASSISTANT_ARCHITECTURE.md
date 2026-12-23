@@ -324,6 +324,8 @@ Pending records block model/connection and credential mutations; terminal connec
 also deletes its Batch records, while ordinary job history retains usage/results.
 
 The shared mood configuration retains independent gates for tagging and cleanup.
+Saving the tagger configures both roles and clearing it removes both, because Setup
+does not show cleanup.
 Cleanup is optional manual-tag catalog maintenance, never a prerequisite or second pass
 for tagging. Only the task being used needs its own current certification. Inference
 identity hashes the task's rendered prompt/schema and meaningful inference settings; runtime

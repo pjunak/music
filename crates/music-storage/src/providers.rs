@@ -1118,29 +1118,29 @@ impl ProviderRepository for SqliteStorage {
                 .begin_with(BEGIN_WRITE)
                 .await
                 .map_err(box_storage)?;
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM assistant_model_roles WHERE role_id = ?)",
-            )
-            .bind(role_id)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(box_storage)?;
-            if !exists {
+            // Saving the tagger also configures cleanup, which Setup does not show.
+            // Clear both, or the hidden role keeps its connection undeletable.
+            let cleanup = (role_id == "music_tagger").then_some("tag_cleanup");
+            let mut deleted = 0;
+            for role_id in std::iter::once(role_id).chain(cleanup) {
+                if role_has_active_model_job(&mut transaction, role_id)
+                    .await
+                    .map_err(box_storage)?
+                {
+                    transaction.rollback().await.map_err(box_storage)?;
+                    return Ok(ProviderMutationOutcome::RoleModelJobActive);
+                }
+                deleted += sqlx::query("DELETE FROM assistant_model_roles WHERE role_id = ?")
+                    .bind(role_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(box_storage)?
+                    .rows_affected();
+            }
+            if deleted == 0 {
                 transaction.rollback().await.map_err(box_storage)?;
                 return Ok(ProviderMutationOutcome::NotFound);
             }
-            if role_has_active_model_job(&mut transaction, role_id)
-                .await
-                .map_err(box_storage)?
-            {
-                transaction.rollback().await.map_err(box_storage)?;
-                return Ok(ProviderMutationOutcome::RoleModelJobActive);
-            }
-            sqlx::query("DELETE FROM assistant_model_roles WHERE role_id = ?")
-                .bind(role_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(box_storage)?;
             transaction.commit().await.map_err(box_storage)?;
             Ok(ProviderMutationOutcome::Applied)
         })
@@ -1529,6 +1529,70 @@ mod tests {
         batch.state = BatchState::parse("cancelled");
         assert!(storage.update_model_batch("submitted", &batch).await?);
         assert!(storage.pending_model_batch().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clearing_the_tagger_releases_its_connection()
+    -> Result<(), Box<dyn Error + Send + Sync>> {
+        let (_directory, storage) = storage().await?;
+        let connection = connection("aabbccddeeff00112233445566778899", "Fixture");
+        storage.create_provider_connection(&connection).await?;
+        let mut other = role(&connection.id);
+        other.role_id = "eq_assistant".to_owned();
+        for role in [&role(&connection.id), &other] {
+            storage
+                .save_model_role(&connection.fingerprint(), role, false)
+                .await?;
+        }
+        let set_cleanup_job = async |status: &str| {
+            sqlx::query(
+                "INSERT INTO background_jobs \
+                 (id, kind, status, parameters_json, result_json, error, progress_current, \
+                  progress_total, progress_phase, progress_message, attempts, retry_of_id, \
+                  created_at, updated_at, lane, schema_version, restartable, checkpoint_policy) \
+                 VALUES ('cleanup-job', 'assistant.model-tag-cleanup', ?, \
+                         '{\"role_id\":\"tag_cleanup\"}', NULL, NULL, 0, NULL, '', '', 0, NULL, \
+                         CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'provider', 1, 0, 'replace') \
+                 ON CONFLICT(id) DO UPDATE SET status = excluded.status",
+            )
+            .bind(status)
+            .execute(&storage.pool)
+            .await
+        };
+
+        // Work on either role keeps both.
+        set_cleanup_job("running").await?;
+        assert_eq!(
+            storage.delete_model_role("music_tagger").await?,
+            ProviderMutationOutcome::RoleModelJobActive
+        );
+        assert_eq!(storage.model_roles().await?.len(), 3);
+        set_cleanup_job("succeeded").await?;
+
+        assert_eq!(
+            storage.delete_model_role("music_tagger").await?,
+            ProviderMutationOutcome::Applied
+        );
+        let roles = storage.model_roles().await?;
+        assert_eq!(roles.len(), 1);
+        assert_eq!(roles[0].role_id, "eq_assistant");
+        assert_eq!(
+            storage.delete_provider_connection(&connection.id).await?,
+            ProviderMutationOutcome::ConnectionInUse
+        );
+        assert_eq!(
+            storage.delete_model_role("eq_assistant").await?,
+            ProviderMutationOutcome::Applied
+        );
+        assert_eq!(
+            storage.delete_model_role("eq_assistant").await?,
+            ProviderMutationOutcome::NotFound
+        );
+        assert_eq!(
+            storage.delete_provider_connection(&connection.id).await?,
+            ProviderMutationOutcome::Applied
+        );
         Ok(())
     }
 
