@@ -1762,6 +1762,9 @@ async fn resolve_missing(
             MissingAction::Relink(value) => Some(path(&value)?),
         },
     };
+    if let Some(target) = &decision.replacement {
+        ensure_not_in_use(&state, target).await?;
+    }
     if !library(&state)?
         .coordinator
         .resolve_missing(decision)
@@ -1776,6 +1779,35 @@ async fn resolve_missing(
         ));
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Relinking retires the replacement's own track, which would drop it from the
+/// room mid-song. An unknown path is left for the coordinator to refuse.
+async fn ensure_not_in_use(state: &HttpState, target: &LibraryPath) -> Result<(), ApiError> {
+    let Some(track) = library(state)?
+        .service
+        .track_by_path(target)
+        .await
+        .map_err(|error| {
+            tracing::error!(error=%ErrorChain(error.as_ref()),"read the relink target");
+            ApiError::internal()
+        })?
+    else {
+        return Ok(());
+    };
+    let publication = state
+        .playback
+        .as_ref()
+        .ok_or_else(ApiError::service_unavailable)?
+        .snapshot()
+        .await
+        .map_err(|_| ApiError::service_unavailable())?;
+    if publication.state.is_playing_or_queued(track.id) {
+        return Err(ApiError::conflict(
+            "That file is playing or queued. Let it finish or remove it from the queue, then relink.",
+        ));
+    }
+    Ok(())
 }
 
 #[utoipa::path(

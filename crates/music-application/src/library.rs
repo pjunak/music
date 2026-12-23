@@ -2191,6 +2191,13 @@ impl LibraryService {
         self.repository.track(track_id).await
     }
 
+    pub async fn track_by_path(
+        &self,
+        path: &LibraryPath,
+    ) -> Result<Option<IndexedTrack>, LibraryDependencyError> {
+        self.repository.track_by_path(path).await
+    }
+
     pub async fn tracks_by_ids(
         &self,
         track_ids: &[TrackId],

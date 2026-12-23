@@ -264,6 +264,16 @@ impl PlaybackState {
         self.ambient.position_anchor_ms = None;
     }
 
+    /// Whether the room is on this track now or will still reach it.
+    #[must_use]
+    pub fn is_playing_or_queued(&self, id: TrackId) -> bool {
+        self.ambient.current_track_id == Some(id)
+            || self.ambient.queue.contains(&id)
+            || self.interrupt.as_ref().is_some_and(|interrupt| {
+                interrupt.current_track_id == id || interrupt.queue.contains(&id)
+            })
+    }
+
     /// Adopt the active mode's output policy. Leaving multi-output keeps the
     /// longest-running output so the room does not jump to another speaker.
     pub fn apply_output_policy(&mut self, multiple_outputs: bool) -> bool {

@@ -69,7 +69,8 @@ is selected using [the validation matrix](VALIDATION.md).
   states. A scan hides absent tracks from playback, search and counts. Keep
   their IDs, playlist slots, user metadata and original associations. A rescan
   restores matching paths. In Library, review same-size candidates explicitly
-  before relinking or forget an absent track. Never merge by size or mtime.
+  before relinking or forget an absent track. Never merge by size or mtime. Refuse
+  to relink to a file that is playing or queued.
   Return a converted stream to its old path and rescan before moving it in Music.
 - Moves, renames, deletes, uploads, and metadata edits happen only through
   explicit user actions. Conflict handling remains ask-first with `rename`,

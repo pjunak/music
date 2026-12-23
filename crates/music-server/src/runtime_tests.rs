@@ -25,7 +25,7 @@ use music_application::cleanup_sources::CleanupSourceRepository;
 use music_application::jobs::{
     JobCheckpointPolicy, JobDefinition, JobFinish, JobLane, JobRepository, NewJob,
 };
-use music_application::library::{LibraryFileMutation, ReconciliationStatus};
+use music_application::library::{LibraryFileMutation, LibraryRepository, ReconciliationStatus};
 use music_application::modes::{
     ModeDocument, ModeImportPlaylist, ModeMutation, ModeMutationDataEffects, ModeMutationEffects,
     ModeMutationFailureKind, PresetDocument,
@@ -3832,6 +3832,114 @@ async fn library_status_shows_a_generation_only_after_playback_holds_it()
     assert_eq!(observed, vec![(after, before)]);
     spawned.handle.shutdown();
     spawned.task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relinking_refuses_a_file_the_room_is_playing_or_will_play()
+-> Result<(), Box<dyn Error + Send + Sync>> {
+    use music_application::playback::{CatalogGeneration, ResolvedPlaybackCommand};
+    use music_domain::{LibraryPath, PlaybackCommand, PlaybackState};
+
+    let directory = tempdir()?;
+    let config = runtime_config(directory.path())?;
+    crate::storage_admin::create_storage_directories(&config)?;
+    let music = config.music_dir.clone();
+    fs::write(music.join("old.wav"), reference_wav()?)?;
+    fs::write(
+        music.join("other.wav"),
+        [reference_wav()?, vec![0; 2]].concat(),
+    )?;
+    let runtime = AppRuntime::start(config).await?;
+    let (router, cookie) = operator_router(&runtime)
+        .await
+        .map_err(|error| error.to_string())?;
+    let coordinator = runtime.library.clone();
+    coordinator.reconcile().await?;
+    fs::rename(music.join("old.wav"), music.join("new.wav"))?;
+    coordinator.reconcile().await?;
+
+    let id = async |path: &str| -> Result<_, Box<dyn Error + Send + Sync>> {
+        let path = LibraryPath::parse(path)?;
+        let track = runtime.storage.track_by_path(&path).await?;
+        Ok(track.ok_or("track is not indexed")?.id)
+    };
+    let (new, other) = (id("new.wav").await?, id("other.wav").await?);
+    let missing = runtime.storage.missing_tracks().await?;
+    assert_eq!(missing.len(), 1);
+    let relink = async || -> Result<_, Box<dyn Error + Send + Sync>> {
+        let body = json!({
+            "id": missing[0].id.get(),
+            "path": "old.wav",
+            "generation": coordinator.status().generation.get(),
+            "action": {"relink": "new.wav"},
+        });
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/library/missing/resolve")
+                    .header("cookie", &cookie)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))?,
+            )
+            .await?;
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 64 * 1024).await?;
+        Ok((status, String::from_utf8(body.to_vec())?))
+    };
+    // Everything but the running clock.
+    let room = |state: &PlaybackState| {
+        let ambient = &state.ambient;
+        (
+            state.publication_revision,
+            state.is_playing,
+            ambient.current_track_id,
+            ambient.queue.clone(),
+        )
+    };
+    for commands in [
+        vec![PlaybackCommand::AmbientPlayTrack(new)],
+        vec![
+            PlaybackCommand::AmbientPlayTrack(other),
+            PlaybackCommand::AmbientEnqueue {
+                track_id: new,
+                position: None,
+            },
+        ],
+    ] {
+        for command in commands {
+            let generation = CatalogGeneration {
+                library: coordinator.status().generation.get(),
+                modes: runtime.modes.snapshot().ok_or("no modes")?.generation,
+            };
+            runtime
+                .playback
+                .execute(ResolvedPlaybackCommand::at_generation(command, generation))
+                .await?;
+        }
+        let before = runtime.playback.snapshot().await?.state;
+        assert!(before.is_playing);
+        let (status, body) = relink().await?;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("playing or queued"), "{body}");
+        let after = runtime.playback.snapshot().await?.state;
+        assert_eq!(room(&after), room(&before));
+        assert_eq!(runtime.storage.missing_tracks().await?.len(), 1);
+    }
+
+    runtime
+        .playback
+        .execute(ResolvedPlaybackCommand::direct(
+            PlaybackCommand::AmbientClearQueue,
+        ))
+        .await?;
+    let (status, body) = relink().await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(id("new.wav").await?, missing[0].id);
+    let state = runtime.playback.snapshot().await?.state;
+    assert_eq!(state.ambient.current_track_id, Some(other));
+    assert!(state.is_playing);
+    runtime.shutdown().await?;
     Ok(())
 }
 
