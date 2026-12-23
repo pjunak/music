@@ -215,3 +215,27 @@ it("advances an ended track whose end event never arrived", async () => {
     vi.unstubAllGlobals();
   }
 });
+
+it("pauses and resumes the music under a ducked interrupt", async () => {
+  const { engine, state, first } = await playingEngine();
+  try {
+    const ducked: PlayerState = {
+      ...state, position_epoch: 1,
+      interrupt: {
+        current_track_id: 9, queue: [], position_ms: 0, position_anchored_at: null,
+        return_to_ambient: true, fade_in_ms: 0, fade_out_ms: 0, duck_to: 0.25,
+      },
+    };
+    engine.applyState(ducked, true);
+    vi.mocked(first.pause).mockClear();
+    vi.mocked(first.play).mockClear();
+    engine.applyState({ ...ducked, is_playing: false }, true);
+    expect(first.pause).toHaveBeenCalled();
+    expect(first.play).not.toHaveBeenCalled();
+    engine.applyState(ducked, true);
+    expect(first.play).toHaveBeenCalled();
+  } finally {
+    engine.destroy();
+    vi.unstubAllGlobals();
+  }
+});

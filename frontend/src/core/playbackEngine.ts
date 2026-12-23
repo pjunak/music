@@ -551,11 +551,14 @@ export class PlaybackEngine {
         }
         this.lastAmbientId = newAmbientId;
       }
-
-      if (newIsPlaying !== this.lastIsPlaying) {
-        if (newIsPlaying) this.resumeAmbient();
-        else this.pauseAmbient();
-      }
+    }
+    // A ducking interrupt leaves ambient playing, so pause still reaches it.
+    if (
+      newIsPlaying !== this.lastIsPlaying &&
+      (newInterruptId === null || this.currentDuckTo !== null)
+    ) {
+      if (newIsPlaying) this.resumeAmbient();
+      else this.pauseAmbient();
     }
 
     // Same-track updates: seeks are protocol events now. The server bumps
@@ -810,7 +813,6 @@ export class PlaybackEngine {
   }
 
   private resumeAmbient(): void {
-    if (this.lastInterruptId !== null) return;
     const ch = this.currentChannel();
     if (ch) this.safePlay("ambient", ch.el);
   }
