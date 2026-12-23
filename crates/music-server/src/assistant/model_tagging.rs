@@ -28,7 +28,7 @@ use super::schema::{
     nullable_string_schema, review_status_default_pending_schema, true_schema,
 };
 use super::shared::{
-    ModelTaggingScopeWire, ReviewStatusWire, analysis_service, default_page_limit,
+    ModelTaggingScopeWire, ReviewStatusWire, context_overview, default_page_limit,
     enqueue_model_feature, map_assistant_error, map_local_analysis_error, model_role_availability,
     service,
 };
@@ -428,8 +428,8 @@ pub(super) async fn model_tagging_availability(
         .iter()
         .map(|track| track.track.clone())
         .collect::<Vec<_>>();
-    let contexts = analysis_service(state)?
-        .current_contexts(&indexed)
+    let contexts = context_overview(state)?
+        .current_evidence(&indexed)
         .await
         .map_err(map_local_analysis_error)?;
     let tracks_with_full_context = contexts

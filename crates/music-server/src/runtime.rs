@@ -21,6 +21,7 @@ use music_application::cleanup::{
 use music_application::cleanup_sources::{
     CleanupSourceRepository, CleanupSourceRuntime, CleanupSourceService,
 };
+use music_application::context_overview::ContextOverviewService;
 use music_application::jobs::{
     JobCoordinatorError, JobHandler, JobRepository, JobService, SpawnedJobCoordinator,
     start_job_coordinator,
@@ -85,7 +86,7 @@ pub struct AppRuntime {
     playback: PlaybackActorHandle,
     auth: Arc<RuntimeAuth>,
     assistant: Arc<AssistantService>,
-    local_analysis: Arc<LocalAnalysisService>,
+    context_overview: Arc<ContextOverviewService>,
     backup: Arc<BackupService>,
     devices: Arc<RuntimeDevices>,
     library: LibraryCoordinatorHandle,
@@ -200,6 +201,10 @@ impl AppRuntime {
                 ComponentStatus::Ready
             },
         );
+        let context_overview = Arc::new(ContextOverviewService::new(
+            storage.clone(),
+            voice_analyzer.clone(),
+        ));
         let local_analysis = Arc::new(LocalAnalysisService::with_voice_analyzer(
             Arc::clone(&local_analysis_repository),
             voice_analyzer.clone(),
@@ -428,7 +433,7 @@ impl AppRuntime {
             playback,
             auth,
             assistant,
-            local_analysis,
+            context_overview,
             backup,
             devices,
             library,
@@ -470,7 +475,7 @@ impl AppRuntime {
                 health: self.health.clone(),
                 shutdown: self.supervisor.cancellation_token(),
                 assistant: Arc::clone(&self.assistant),
-                local_analysis: Arc::clone(&self.local_analysis),
+                context_overview: Arc::clone(&self.context_overview),
                 playback: self.playback.clone(),
                 auth: Arc::clone(&self.auth),
                 backup: Arc::clone(&self.backup),

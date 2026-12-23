@@ -28,7 +28,7 @@ use super::schema::{
     nullable_object_schema, nullable_string_schema, nullable_voice_reason_schema,
     positive_exclusive_integer_schema, voice_analyzer_id_schema, voice_analyzer_status_schema,
 };
-use super::shared::{ModelTaggingScopeWire, analysis_service, map_local_analysis_error};
+use super::shared::{ModelTaggingScopeWire, context_overview, map_local_analysis_error};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, ToSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -180,8 +180,8 @@ pub(super) async fn library_context_summary(
     State(state): State<HttpState>,
     _operator: Operator,
 ) -> Result<Json<LibraryContextSummaryResponse>, ApiError> {
-    let summary = analysis_service(&state)?
-        .context_summary()
+    let summary = context_overview(&state)?
+        .summary()
         .await
         .map_err(map_local_analysis_error)?;
     Ok(Json(library_context_summary_response(summary)?))
@@ -207,8 +207,8 @@ pub(super) async fn library_track_context(
         .ok()
         .and_then(|value| TrackId::new(value).ok())
         .ok_or_else(ApiError::validation)?;
-    let detail = analysis_service(&state)?
-        .context_detail(track_id)
+    let detail = context_overview(&state)?
+        .detail(track_id)
         .await
         .map_err(map_local_analysis_error)?
         .ok_or_else(|| ApiError::not_found_message("Track not found"))?;

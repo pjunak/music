@@ -1070,6 +1070,8 @@ Accepted/manual tags never change as part of inference or reconsideration.
   database mood tags only through explicit single or bulk review.
   The analysis page polls only the job list: its summary and tagging plan read every stored
   analysis, so they load on open and again when a run or pending batch ends.
+  They read through `context_overview`, which leaves the stored timelines behind; only one
+  track's detail loads its own.
 
 ### Manual-tag cleanup
 

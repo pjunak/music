@@ -10,7 +10,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use music_application::assistant::{AssistantService, LocalAnalysisService};
+use music_application::assistant::AssistantService;
+use music_application::context_overview::ContextOverviewService;
 use music_application::jobs::JobService;
 use music_application::modes::ModeCoordinatorHandle;
 use music_application::playback::PlaybackActorHandle;
@@ -54,7 +55,7 @@ pub(crate) struct HttpState {
     pub(crate) health: HealthRegistry,
     pub(crate) shutdown: CancellationToken,
     pub(crate) assistant: Option<Arc<AssistantService>>,
-    pub(crate) local_analysis: Option<Arc<LocalAnalysisService>>,
+    pub(crate) context_overview: Option<Arc<ContextOverviewService>>,
     pub(crate) playback: Option<PlaybackActorHandle>,
     pub(crate) auth: Option<Arc<RuntimeAuth>>,
     pub(crate) backup: Option<Arc<BackupService>>,
@@ -72,7 +73,7 @@ pub(crate) struct RuntimeServices {
     pub(crate) health: HealthRegistry,
     pub(crate) shutdown: CancellationToken,
     pub(crate) assistant: Arc<AssistantService>,
-    pub(crate) local_analysis: Arc<LocalAnalysisService>,
+    pub(crate) context_overview: Arc<ContextOverviewService>,
     pub(crate) playback: PlaybackActorHandle,
     pub(crate) auth: Arc<RuntimeAuth>,
     pub(crate) backup: Arc<BackupService>,
@@ -129,7 +130,7 @@ pub fn build_router(config: &AppConfig, services: RuntimeServices) -> Result<Rou
             health: services.health,
             shutdown: services.shutdown,
             assistant: Some(services.assistant),
-            local_analysis: Some(services.local_analysis),
+            context_overview: Some(services.context_overview),
             playback: Some(services.playback),
             auth: Some(services.auth),
             backup: Some(services.backup),
@@ -156,7 +157,7 @@ fn build_router_without_playback(
             health,
             shutdown: CancellationToken::new(),
             assistant: None,
-            local_analysis: None,
+            context_overview: None,
             playback: None,
             auth: None,
             backup: None,

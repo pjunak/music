@@ -14,6 +14,7 @@ pub mod auth;
 pub mod cleanup;
 pub mod cleanup_enrichment;
 pub mod cleanup_sources;
+pub mod context_overview;
 pub mod devices;
 mod error_chain;
 pub mod jobs;

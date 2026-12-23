@@ -5,12 +5,75 @@ use music_application::assistant::{
     MODEL_TAG_ANALYZER_ID, ModelAnalysisWrite, context_source_signature,
     model_tag_source_signature, parse_context_state,
 };
+use music_application::context_overview::{ContextHeader, ContextOverviewRepository};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{AssertSqlSafe, Row, Sqlite, Transaction};
 
 use crate::library::{TRACK_COLUMNS, indexed_track_from_row};
 use crate::sqlite::BEGIN_WRITE;
 use crate::{SqliteStorage, StorageError};
+
+impl ContextOverviewRepository for SqliteStorage {
+    fn context_headers(&self) -> AssistantFuture<'_, Vec<ContextHeader>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT track_id, source_signature, completeness, \
+                 json_extract(stages_json, '$.voice.status') AS voice_status, \
+                 CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds \
+                 FROM track_contexts WHERE analyzer_id = ?",
+            )
+            .bind(LOCAL_CONTEXT_ANALYZER_ID)
+            .fetch_all(&self.pool)
+            .await?;
+            rows.iter()
+                .map(|row| {
+                    Ok(ContextHeader {
+                        track_id: music_domain::TrackId::new(row.try_get("track_id")?)?,
+                        source_signature: row.try_get("source_signature")?,
+                        completeness: row.try_get("completeness")?,
+                        voice_status: row.try_get("voice_status")?,
+                        updated_at_unix_seconds: row.try_get("updated_at_unix_seconds")?,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn context_state(
+        &self,
+        track_id: music_domain::TrackId,
+    ) -> AssistantFuture<'_, Option<ContextState>> {
+        Box::pin(async move {
+            let row = sqlx::query(CONTEXT_OF_TRACK)
+                .bind(track_id.get())
+                .bind(LOCAL_CONTEXT_ANALYZER_ID)
+                .fetch_optional(&self.pool)
+                .await?;
+            row.map(|row| context_state_from_row(track_id, &row).map_err(box_storage))
+                .transpose()
+        })
+    }
+
+    fn context_evidence(&self) -> AssistantFuture<'_, Vec<ContextState>> {
+        Box::pin(async move {
+            let rows = sqlx::query(
+                "SELECT track_id, source_signature, job_id, completeness, summary_json, \
+                 '[]' AS timeline_json, sections_json, '{}' AS technical_json, stages_json, \
+                 CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds \
+                 FROM track_contexts WHERE analyzer_id = ?",
+            )
+            .bind(LOCAL_CONTEXT_ANALYZER_ID)
+            .fetch_all(&self.pool)
+            .await?;
+            rows.iter()
+                .map(|row| {
+                    let track_id = music_domain::TrackId::new(row.try_get("track_id")?)?;
+                    context_state_from_row(track_id, row).map_err(box_storage)
+                })
+                .collect()
+        })
+    }
+}
 
 impl LocalAnalysisRepository for SqliteStorage {
     fn analysis_states<'a>(
@@ -534,6 +597,11 @@ fn valid_hex_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+const CONTEXT_OF_TRACK: &str = "SELECT source_signature, job_id, completeness, summary_json, \
+     timeline_json, sections_json, technical_json, stages_json, \
+     CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds \
+     FROM track_contexts WHERE track_id = ? AND analyzer_id = ?";
+
 pub(crate) async fn current_model_context(
     transaction: &mut Transaction<'_, Sqlite>,
     track: &music_domain::IndexedTrack,
@@ -550,17 +618,12 @@ pub(crate) async fn current_model_context(
                 ))
             },
         )?;
-    let row = sqlx::query(
-        "SELECT source_signature, job_id, completeness, summary_json, \
-         timeline_json, sections_json, technical_json, stages_json, \
-         CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds \
-         FROM track_contexts WHERE track_id = ? AND analyzer_id = ?",
-    )
-    .bind(track.id.get())
-    .bind(LOCAL_CONTEXT_ANALYZER_ID)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(box_storage)?;
+    let row = sqlx::query(CONTEXT_OF_TRACK)
+        .bind(track.id.get())
+        .bind(LOCAL_CONTEXT_ANALYZER_ID)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(box_storage)?;
     Ok(row
         .as_ref()
         .filter(|row| {
@@ -1093,6 +1156,120 @@ mod tests {
             .await?,
             0
         );
+        Ok(())
+    }
+
+    /// The narrow queries must agree with the service that reads complete
+    /// documents, whatever state each track is in.
+    #[tokio::test]
+    async fn the_overview_agrees_with_complete_documents()
+    -> Result<(), Box<dyn Error + Send + Sync>> {
+        use std::sync::Arc;
+
+        use music_application::assistant::{LocalAnalysisService, VoiceAnalyzerStatus};
+        use music_application::context_overview::ContextOverviewService;
+
+        let (_directory, storage) = storage().await?;
+        for id in 2..=12 {
+            sqlx::query("INSERT INTO tracks (path, title, artist, album_artist, album, genre, length_s, display_title, origin, size_bytes, mtime, added_at) VALUES (?, 'Title', 'Artist', '', '', '', 60.0, ?, '', ?, 20, CURRENT_TIMESTAMP)")
+                .bind(format!("{id}.flac"))
+                .bind(if id % 2 == 0 { "Named" } else { "" })
+                .bind(id)
+                .execute(&storage.pool)
+                .await?;
+        }
+        let voice = "c".repeat(64);
+        let tracks = storage.all_tracks().await?;
+        assert_eq!(tracks.len(), 12);
+        let object = |value: serde_json::Value| value.as_object().cloned().ok_or("object");
+        // Track 1 is never analyzed. Tracks 9 to 11 change after their analysis,
+        // 10 to 12 also have a failure, and 12 was only ever a failure.
+        for track in &tracks {
+            let id = track.id.get();
+            let signature =
+                context_source_signature(track, LOCAL_CONTEXT_IMPLEMENTATION_ID, Some(&voice))?;
+            let stages = match id {
+                2 => serde_json::json!({"spectrum": {"status": "completed"}}),
+                3 => serde_json::json!({"voice": {"status": "pending"}}),
+                4 => serde_json::json!({"voice": {"status": "unavailable"}}),
+                5 => serde_json::json!({"voice": {"status": "not_configured"}}),
+                _ => serde_json::json!({"voice": {"status": "completed"}}),
+            };
+            if (2..=11).contains(&id) {
+                let stored = LocalAnalysisRepository::store_context(
+                    &storage,
+                    LOCAL_CONTEXT_ANALYZER_ID,
+                    LOCAL_CONTEXT_IMPLEMENTATION_ID,
+                    Some(&voice),
+                    "job",
+                    &ContextWrite {
+                        track_id: track.id,
+                        source_signature: signature.clone(),
+                        completeness: if id % 3 == 0 { "partial" } else { "full" }.to_owned(),
+                        summary: object(
+                            serde_json::json!({"schema_version": LOCAL_CONTEXT_ANALYZER_ID, "tempo": id}),
+                        )?,
+                        timeline: vec![object(serde_json::json!({"at_seconds": id}))?],
+                        sections: vec![object(serde_json::json!({"start": id}))?],
+                        technical: object(serde_json::json!({"rate": id}))?,
+                        stages: object(stages)?,
+                    },
+                )
+                .await?;
+                assert!(stored);
+            }
+            if id >= 10 {
+                sqlx::query("INSERT INTO track_analysis_failures (track_id, analyzer_id, source_signature, job_id, error, updated_at) VALUES (?, ?, ?, 'job', 'unreadable', '2030-01-01 00:00:00')")
+                    .bind(id)
+                    .bind(LOCAL_CONTEXT_ANALYZER_ID)
+                    .bind(if id == 11 { "d".repeat(64) } else { signature })
+                    .execute(&storage.pool)
+                    .await?;
+            }
+        }
+        sqlx::query("UPDATE track_contexts SET source_signature = ? WHERE track_id IN (9, 10, 11)")
+            .bind("e".repeat(64))
+            .execute(&storage.pool)
+            .await?;
+
+        let storage = Arc::new(storage);
+        for analyzer in [
+            VoiceAnalyzerStatus::ready(&voice),
+            VoiceAnalyzerStatus::unavailable_with_signature("offline", &voice),
+            VoiceAnalyzerStatus::not_configured(),
+        ] {
+            let complete =
+                LocalAnalysisService::with_voice_analyzer(storage.clone(), analyzer.clone());
+            let overview = ContextOverviewService::new(storage.clone(), analyzer.clone());
+            let summary = overview.summary().await?;
+            assert_eq!(summary, complete.context_summary().await?);
+            if analyzer.is_ready() {
+                assert_eq!((summary.full_tracks, summary.partial_tracks), (5, 2));
+                assert_eq!((summary.stale_tracks, summary.failed_tracks), (3, 2));
+                assert_eq!(summary.voice_detection.completed_tracks, 3);
+                assert_eq!(summary.voice_detection.failed_tracks, 1);
+            } else if analyzer.source_signature.is_none() {
+                assert_eq!((summary.analyzed_tracks, summary.stale_tracks), (0, 10));
+            }
+            let mut statuses = std::collections::BTreeSet::new();
+            for track in &tracks {
+                let detail = overview.detail(track.id).await?;
+                assert_eq!(detail, complete.context_detail(track.id).await?);
+                statuses.insert(detail.ok_or("detail")?.status);
+            }
+            if analyzer.is_ready() {
+                assert_eq!(statuses.len(), 5, "{statuses:?}");
+            }
+            let mut contexts = complete.current_contexts(&tracks).await?;
+            for context in contexts.values_mut() {
+                context.timeline.clear();
+                context.technical.clear();
+            }
+            assert_eq!(overview.current_evidence(&tracks).await?, contexts);
+        }
+        let unknown = music_domain::TrackId::new(99)?;
+        let overview = ContextOverviewService::new(storage, VoiceAnalyzerStatus::ready(&voice));
+        assert_eq!(overview.detail(unknown).await?, None);
         Ok(())
     }
 }
