@@ -179,12 +179,22 @@ impl Display for LibraryQueryError {
 
 impl Error for LibraryQueryError {}
 
+/// What tells a person whether two files hold the same recording. The text
+/// comes from the file's own tags, never from names entered in Music.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordingDetails {
+    pub path: String,
+    pub title: String,
+    pub artist: String,
+    pub duration: Duration,
+}
+
 #[derive(Debug)]
 pub struct MissingTrack {
     pub id: TrackId,
-    pub path: String,
+    pub recording: RecordingDetails,
     pub has_original: bool,
-    pub candidates: Vec<String>,
+    pub candidates: Vec<RecordingDetails>,
 }
 
 #[derive(Debug)]

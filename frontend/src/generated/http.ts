@@ -884,10 +884,10 @@ export type MissingAction = "forget" | {
 };
 
 export type MissingTrackOut = {
-  candidates: string[];
+  candidates: RecordingDetailsOut[];
   has_original: boolean;
   id: number;
-  path: string;
+  recording: RecordingDetailsOut;
 };
 
 export type MissingTracksOut = {
@@ -1391,6 +1391,13 @@ export type ReadinessSnapshot = {
 };
 
 export type ReadinessStatus = "starting" | "ready" | "degraded" | "not_ready";
+
+export type RecordingDetailsOut = {
+  artist: string;
+  length_s: number;
+  path: string;
+  title: string;
+};
 
 export type ReloadResult = {
   errors: Record<string, string>;

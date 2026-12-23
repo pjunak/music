@@ -18,8 +18,8 @@ use music_application::cleanup_sources::CleanupSourceService;
 use music_application::library::{
     FolderMutationResult, LibraryCoordinatorError, LibraryCoordinatorHandle,
     LibraryMutationFailureKind, LibrarySearch, LibraryService, LibrarySortKey,
-    LibraryUploadBatchItem, SortOrder, StagedLibraryUpload, TrackMetadataField, TrackMetadataPatch,
-    UploadConflictPolicy,
+    LibraryUploadBatchItem, RecordingDetails, SortOrder, StagedLibraryUpload, TrackMetadataField,
+    TrackMetadataPatch, UploadConflictPolicy,
 };
 use music_domain::{IndexedTrack, LibraryPath, TrackId};
 use music_media::{
@@ -1691,11 +1691,31 @@ fn map_media_worker_error(error: BlockingMediaError) -> ApiError {
 }
 
 #[derive(Serialize, ToSchema)]
+struct RecordingDetailsOut {
+    path: String,
+    title: String,
+    artist: String,
+    #[schema(schema_with = openapi_number)]
+    length_s: f64,
+}
+
+impl From<RecordingDetails> for RecordingDetailsOut {
+    fn from(details: RecordingDetails) -> Self {
+        Self {
+            path: details.path,
+            title: details.title,
+            artist: details.artist,
+            length_s: details.duration.as_secs_f64(),
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
 struct MissingTrackOut {
     id: i64,
-    path: String,
+    recording: RecordingDetailsOut,
     has_original: bool,
-    candidates: Vec<String>,
+    candidates: Vec<RecordingDetailsOut>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1737,9 +1757,9 @@ async fn missing_tracks(
         .into_iter()
         .map(|t| MissingTrackOut {
             id: t.id.get(),
-            path: t.path,
+            recording: t.recording.into(),
             has_original: t.has_original,
-            candidates: t.candidates,
+            candidates: t.candidates.into_iter().map(Into::into).collect(),
         })
         .collect();
     Ok(Json(MissingTracksOut { generation, tracks }))

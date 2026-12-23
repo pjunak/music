@@ -13,7 +13,7 @@ use music_application::library::{
     LibraryMutationRepository, LibraryRepository, LibrarySearch, LibrarySearchResult,
     LibrarySortKey, LibraryStatus, LibraryTrackMutationCommit, LibraryUploadMutationCommit,
     MissingDecision, MissingTrack, ReconciliationCommit, ReconciliationStatus,
-    ReconciliationSummary, SortOrder, TrackMetadataField, TrackMetadataPatch,
+    ReconciliationSummary, RecordingDetails, SortOrder, TrackMetadataField, TrackMetadataPatch,
     TrackMetadataPatchValue,
 };
 use music_application::recovery::RecoveryJournalId;
@@ -70,16 +70,16 @@ impl LibraryRepository for SqliteStorage {
 
     fn missing_tracks(&self) -> LibraryFuture<'_, Vec<MissingTrack>> {
         Box::pin(async move {
-            let rows = sqlx::query("SELECT id,path,size_bytes, EXISTS(SELECT 1 FROM track_originals WHERE track_id=tracks.id) AS kept FROM tracks WHERE missing=1 ORDER BY path").fetch_all(&self.pool).await?;
+            let rows = sqlx::query("SELECT id,path,title,artist,length_s,size_bytes, EXISTS(SELECT 1 FROM track_originals WHERE track_id=tracks.id) AS kept FROM tracks WHERE missing=1 ORDER BY path").fetch_all(&self.pool).await?;
             if rows.is_empty() {
                 return Ok(vec![]);
             }
-            let mut candidates = BTreeMap::<i64, Vec<String>>::new();
-            for (size, path) in sqlx::query_as::<_, (i64, String)>(RELINK_CANDIDATES)
-                .fetch_all(&self.pool)
-                .await?
-            {
-                candidates.entry(size).or_default().push(path);
+            let mut candidates = BTreeMap::<i64, Vec<RecordingDetails>>::new();
+            for row in sqlx::query(RELINK_CANDIDATES).fetch_all(&self.pool).await? {
+                candidates
+                    .entry(row.try_get("size_bytes")?)
+                    .or_default()
+                    .push(recording_details(&row)?);
             }
             rows.iter()
                 .map(|row| {
@@ -87,7 +87,7 @@ impl LibraryRepository for SqliteStorage {
                     let size: i64 = row.try_get("size_bytes")?;
                     Ok(MissingTrack {
                         id: TrackId::new(row.try_get("id")?)?,
-                        path: row.try_get("path")?,
+                        recording: recording_details(row)?,
                         has_original,
                         candidates: if has_original {
                             vec![]
@@ -790,7 +790,8 @@ impl CleanupMutationRepository for SqliteStorage {
 }
 
 // A relink may retire a freshly indexed path, never a second authored track.
-const RELINK_CANDIDATES: &str = "SELECT size_bytes,path FROM available_tracks t
+const RELINK_CANDIDATES: &str =
+    "SELECT size_bytes,path,title,artist,length_s FROM available_tracks t
     WHERE display_title='' AND origin=''
     AND NOT EXISTS (SELECT 1 FROM playlist_items WHERE track_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM track_originals WHERE track_id=t.id)
@@ -2231,9 +2232,7 @@ pub(crate) fn indexed_track_from_row(row: &SqliteRow) -> Result<IndexedTrack, St
             })
             .transpose()
     };
-    let duration_seconds: f64 = row.try_get("length_s")?;
-    let duration = Duration::try_from_secs_f64(duration_seconds)
-        .map_err(|_| StorageError::InvalidLibraryRecord("track duration is invalid"))?;
+    let duration = duration_from_row(row)?;
     let size_bytes: i64 = row.try_get("size_bytes")?;
     Ok(IndexedTrack {
         id: TrackId::new(row.try_get("id")?)
@@ -2303,15 +2302,27 @@ struct TrackMetadataCommit<'a> {
 }
 
 fn library_catalog_track_from_row(row: &SqliteRow) -> Result<LibraryCatalogTrack, StorageError> {
-    let duration_seconds: f64 = row.try_get("length_s")?;
     Ok(LibraryCatalogTrack {
         id: TrackId::new(row.try_get("id")?)
             .map_err(|_| StorageError::InvalidLibraryRecord("track id is invalid"))?,
         path: LibraryPath::parse(row.try_get::<String, _>("path")?)
             .map_err(StorageError::InvalidLibraryPath)?,
-        duration: Duration::try_from_secs_f64(duration_seconds)
-            .map_err(|_| StorageError::InvalidLibraryRecord("track duration is invalid"))?,
+        duration: duration_from_row(row)?,
     })
+}
+
+fn recording_details(row: &SqliteRow) -> Result<RecordingDetails, StorageError> {
+    Ok(RecordingDetails {
+        path: row.try_get("path")?,
+        title: row.try_get("title")?,
+        artist: row.try_get("artist")?,
+        duration: duration_from_row(row)?,
+    })
+}
+
+fn duration_from_row(row: &SqliteRow) -> Result<Duration, StorageError> {
+    Duration::try_from_secs_f64(row.try_get("length_s")?)
+        .map_err(|_| StorageError::InvalidLibraryRecord("track duration is invalid"))
 }
 
 fn push_search_filter(query: &mut QueryBuilder<Sqlite>, pattern: &str) {
@@ -2841,7 +2852,7 @@ mod tests {
     #[tokio::test]
     async fn absence_preserves_owned_rows_and_relink_requires_review()
     -> Result<(), Box<dyn Error + Send + Sync>> {
-        use music_application::library::MissingDecision;
+        use music_application::library::{MissingDecision, RecordingDetails};
         let dir = tempdir()?;
         let storage =
             SqliteStorage::open(SqliteStorageOptions::new(dir.path().join("missing.db"))).await?;
@@ -2879,7 +2890,15 @@ mod tests {
         .await?;
         let missing = storage.missing_tracks().await?;
         assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].candidates, ["new.wav"]);
+        let recording = |path: &str, title: &str| RecordingDetails {
+            path: path.to_owned(),
+            title: title.to_owned(),
+            artist: "Artist".to_owned(),
+            duration: Duration::from_secs_f64(12.5),
+        };
+        // The tags decide, not the name entered in Music.
+        assert_eq!(missing[0].recording, recording("old.wav", "Old"));
+        assert_eq!(missing[0].candidates, [recording("new.wav", "New")]);
         assert!(storage.track(TrackId::new(id)?).await?.is_none());
         let decision = |generation| -> Result<MissingDecision, Box<dyn Error + Send + Sync>> {
             Ok(MissingDecision {

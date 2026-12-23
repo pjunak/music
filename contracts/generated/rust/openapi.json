@@ -4183,7 +4183,7 @@
         "properties": {
           "candidates": {
             "items": {
-              "type": "string"
+              "$ref": "#/components/schemas/RecordingDetailsOut"
             },
             "type": "array"
           },
@@ -4194,13 +4194,13 @@
             "format": "int64",
             "type": "integer"
           },
-          "path": {
-            "type": "string"
+          "recording": {
+            "$ref": "#/components/schemas/RecordingDetailsOut"
           }
         },
         "required": [
           "id",
-          "path",
+          "recording",
           "has_original",
           "candidates"
         ],
@@ -6807,6 +6807,29 @@
           "not_ready"
         ],
         "type": "string"
+      },
+      "RecordingDetailsOut": {
+        "properties": {
+          "artist": {
+            "type": "string"
+          },
+          "length_s": {
+            "type": "number"
+          },
+          "path": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "title",
+          "artist",
+          "length_s"
+        ],
+        "type": "object"
       },
       "ReloadResult": {
         "properties": {
