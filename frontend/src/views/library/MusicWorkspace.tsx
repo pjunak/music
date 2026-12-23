@@ -81,6 +81,8 @@ export function MusicWorkspace({
         if (!cancelled) {
           setError(e instanceof Error ? e.message : "load failed");
           setTracks([]);
+          // Bulk actions must never cover rows that are not on screen.
+          setChecked(new Set());
         }
       })
       .finally(() => {
