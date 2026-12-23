@@ -51,6 +51,8 @@ export function MusicWorkspace({
 }) {
   const activeTrackId = usePlayerStore(selectActiveTrackId);
   const [tracks, setTracks] = useState<Track[]>([]);
+  // Every match, which can be more than the rows a search returns.
+  const [total, setTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   // `focused` stays local: the single highlighted row a plain click
@@ -66,12 +68,13 @@ export function MusicWorkspace({
     const fetcher = searching
       ? libraryApi
           .search({ q: query, limit: 200, sort: "artist", order: "asc" })
-          .then((r) => r.tracks)
-      : libraryApi.tree(path).then((r) => r.tracks);
+          .then((r) => ({ tracks: r.tracks, total: r.total }))
+      : libraryApi.tree(path).then((r) => ({ tracks: r.tracks, total: r.tracks.length }));
     void fetcher
-      .then((ts) => {
+      .then(({ tracks: ts, total: matches }) => {
         if (cancelled) return;
         setTracks(ts);
+        setTotal(matches);
         // Prune selection state that fell out of the now-visible set.
         const visible = new Set(ts.map((t) => t.id));
         setChecked((prev) => new Set([...prev].filter((id) => visible.has(id))));
@@ -81,6 +84,7 @@ export function MusicWorkspace({
         if (!cancelled) {
           setError(e instanceof Error ? e.message : "load failed");
           setTracks([]);
+          setTotal(0);
           // Bulk actions must never cover rows that are not on screen.
           setChecked(new Set());
         }
@@ -154,7 +158,11 @@ export function MusicWorkspace({
             <span className="muted small">
               {loading
                 ? "Searching…"
-                : `${tracks.length} match${tracks.length === 1 ? "" : "es"} for “${query}”`}
+                : error !== null
+                  ? `Search for “${query}” failed`
+                  : total > tracks.length
+                    ? `Showing ${tracks.length} of ${total} matches for “${query}”. Refine the search to see the rest.`
+                    : `${total} match${total === 1 ? "" : "es"} for “${query}”`}
             </span>
           </div>
         ) : (
@@ -181,7 +189,7 @@ export function MusicWorkspace({
         />
         <SelectionToolbar
           selected={checked}
-          total={tracks.length}
+          total={total}
           onClear={() => setChecked(new Set())}
           onChanged={() => {
             setChecked(new Set());

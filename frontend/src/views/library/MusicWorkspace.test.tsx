@@ -64,6 +64,30 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("MusicWorkspace search count", () => {
+  it("says when more tracks match than are listed", async () => {
+    const user = userEvent.setup();
+    const listed = Array.from({ length: 200 }, (_, index) => track(index + 1));
+    vi.spyOn(libraryApi, "search").mockResolvedValue(searchResult(listed, 201));
+    render(<Workspace query="forest" />);
+    expect(await screen.findByText(/Showing 200 of 201 matches for “forest”/)).toBeInTheDocument();
+    await user.click(screen.getByLabelText("Select all"));
+    expect(screen.getByText("200 of 201 selected")).toBeInTheDocument();
+  });
+
+  it("gives a plain count when every match is listed", async () => {
+    vi.spyOn(libraryApi, "search").mockResolvedValue(searchResult([track(1)]));
+    render(<Workspace query="forest" />);
+    expect(await screen.findByText("1 match for “forest”")).toBeInTheDocument();
+  });
+
+  it("does not report a failed search as no matches", async () => {
+    vi.spyOn(libraryApi, "search").mockRejectedValue(new Error("Search is unavailable."));
+    render(<Workspace query="forest" />);
+    expect(await screen.findByText("Search for “forest” failed")).toBeInTheDocument();
+  });
+});
+
 describe("MusicWorkspace selection", () => {
   it("offers no bulk action after a search fails", async () => {
     const user = userEvent.setup();
