@@ -1,0 +1,116 @@
+{
+  "before_register": {
+    "type": "state_snapshot",
+    "your_device_id": "",
+    "state": {
+      "active_mode_id": null,
+      "active_output_device_ids": [],
+      "active_preset_ids": [],
+      "active_soundboard_id": null,
+      "ambient": {
+        "current_track_id": null,
+        "history": [],
+        "loop": "off",
+        "position_anchored_at": null,
+        "position_ms": 0,
+        "queue": [],
+        "shuffle": "off",
+        "source_playlist_id": null
+      },
+      "connected_devices": [],
+      "crossfade_ms": 0,
+      "crossfade_type": "linear",
+      "default_device_volume": 1.0,
+      "device_volumes": {},
+      "interrupt": null,
+      "is_playing": false,
+      "last_position_report": null,
+      "looping_sfx": [],
+      "multiple_outputs": false,
+      "position_epoch": 0,
+      "preset_revision": 0,
+      "revision": 0
+    }
+  },
+  "registered_signed_in": {
+    "type": "state_changed",
+    "state": {
+      "active_mode_id": null,
+      "active_output_device_ids": [],
+      "active_preset_ids": [],
+      "active_soundboard_id": null,
+      "ambient": {
+        "current_track_id": null,
+        "history": [],
+        "loop": "off",
+        "position_anchored_at": null,
+        "position_ms": 0,
+        "queue": [],
+        "shuffle": "off",
+        "source_playlist_id": null
+      },
+      "connected_devices": [
+        {
+          "client_id": "phone",
+          "device_id": "phone",
+          "is_output": false,
+          "name": "Phone"
+        }
+      ],
+      "crossfade_ms": 0,
+      "crossfade_type": "linear",
+      "default_device_volume": 1.0,
+      "device_volumes": {},
+      "interrupt": null,
+      "is_playing": false,
+      "last_position_report": null,
+      "looping_sfx": [],
+      "multiple_outputs": false,
+      "position_epoch": 0,
+      "preset_revision": 0,
+      "revision": 0
+    }
+  },
+  "registered_as_guest": {
+    "type": "state_changed",
+    "state": {
+      "active_mode_id": null,
+      "active_output_device_ids": [],
+      "active_preset_ids": [],
+      "active_soundboard_id": null,
+      "ambient": {
+        "current_track_id": null,
+        "history": [],
+        "loop": "off",
+        "position_anchored_at": null,
+        "position_ms": 0,
+        "queue": [],
+        "shuffle": "off",
+        "source_playlist_id": null
+      },
+      "connected_devices": [],
+      "crossfade_ms": 0,
+      "crossfade_type": "linear",
+      "default_device_volume": 1.0,
+      "device_volumes": {},
+      "interrupt": null,
+      "is_playing": false,
+      "last_position_report": null,
+      "looping_sfx": [],
+      "multiple_outputs": false,
+      "position_epoch": 0,
+      "preset_revision": 0,
+      "revision": 0
+    }
+  },
+  "refused_as_guest": {
+    "type": "error",
+    "detail": "guest sessions cannot mutate state — please sign in",
+    "code": null
+  },
+  "session_expired": {
+    "type": "error",
+    "detail": "session expired — please sign in again",
+    "code": "session_expired"
+  }
+}

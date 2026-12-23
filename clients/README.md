@@ -211,6 +211,12 @@ The whole output protocol works **as a guest** — no cookie, no token. A guest 
 A guest **cannot** mutate server state; a mutating action is answered with
 `{"type": "error", "detail": "…", "code": null}`. Authenticated sockets may also receive
 `code: "session_expired"` or `"session_revoked"`. Clients should tolerate `error` messages.
+
+A dead session cookie does not fail the upgrade: the socket is a guest and no message says so.
+A registered client that finds its own `client_id` in `connected_devices` is signed in. One that
+does not should ask `GET /api/auth/me` and treat only a 401 as signed out. Examples:
+[`session-frames.examples.json`](../contracts/fixtures/session-frames.examples.json).
+
 For an output, following without driving is exactly right. The narrow consequences:
 
 - **Identity and default-on survive reconnects; live membership does not.** The server removes a

@@ -182,7 +182,55 @@ mod tests {
     use music_application::playback::{ConnectedClient, PlaybackPublication};
     use music_domain::{ClockSample, PlaybackState, UnitInterval};
 
+    use music_protocol::ServerMessage;
+
     use super::{canonical_state, guest_state};
+
+    /// Baton keeps a copy of these examples and decides from them whether its
+    /// sign-in still works.
+    #[test]
+    fn session_frames_match_the_examples_clients_test_against() -> Result<(), Box<dyn Error>> {
+        let examples: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/fixtures/session-frames.examples.json"
+        ))?;
+        let publication = |clients: Vec<ConnectedClient>| -> Result<_, Box<dyn Error>> {
+            Ok(canonical_state(&PlaybackPublication {
+                state: Arc::new(PlaybackState::default()),
+                connected_clients: clients.into(),
+                sampled_at: ClockSample::new(0, 1_800_000_000.0)?,
+            })?)
+        };
+        let phone = publication(vec![ConnectedClient {
+            client_id: "phone".to_owned(),
+            name: "Phone".to_owned(),
+            is_default_output: false,
+        }])?;
+        let sent = |message: ServerMessage| serde_json::to_value(message);
+        assert_eq!(
+            sent(ServerMessage::StateSnapshot {
+                your_device_id: String::new(),
+                state: publication(Vec::new())?,
+            })?,
+            examples["before_register"]
+        );
+        assert_eq!(
+            sent(ServerMessage::StateChanged {
+                state: phone.clone()
+            })?,
+            examples["registered_signed_in"]
+        );
+        assert_eq!(
+            sent(ServerMessage::StateChanged {
+                state: guest_state(phone, Some("phone")),
+            })?,
+            examples["registered_as_guest"]
+        );
+        for name in ["refused_as_guest", "session_expired"] {
+            let message: ServerMessage = serde_json::from_value(examples[name].clone())?;
+            assert_eq!(sent(message)?, examples[name], "{name}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn guest_projection_reveals_only_its_own_output_capability() -> Result<(), Box<dyn Error>> {
