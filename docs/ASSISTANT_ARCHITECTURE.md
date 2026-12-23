@@ -1068,6 +1068,8 @@ Accepted/manual tags never change as part of inference or reconsideration.
   operator either include incomplete tracks using metadata alone or skip every track without
   full current context. The model may never write `track_user_tags`; accepted suggestions become
   database mood tags only through explicit single or bulk review.
+  The analysis page polls only the job list: its summary and tagging plan read every stored
+  analysis, so they load on open and again when a run or pending batch ends.
 
 ### Manual-tag cleanup
 

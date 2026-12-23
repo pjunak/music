@@ -1,7 +1,7 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as ApiModule from "@/core/api";
 import type {
@@ -156,7 +156,68 @@ beforeEach(() => {
   vi.mocked(jobsApi.list).mockResolvedValue([]);
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("LibraryAnalysisView", () => {
+  it("does not reload library-wide totals while the page is idle", async () => {
+    vi.useFakeTimers();
+    vi.mocked(jobsApi.list).mockImplementation(async (params) =>
+      params?.kind === "assistant.library-context-analysis" ? [job({ status: "succeeded" })] : [],
+    );
+    renderView();
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+
+    expect(vi.mocked(jobsApi.list).mock.calls.length).toBeGreaterThan(50);
+    expect(assistantApi.getLibraryContextSummary).toHaveBeenCalledOnce();
+    expect(assistantApi.planModelTagging).toHaveBeenCalledOnce();
+  });
+
+  it("follows a run without reloading totals and refreshes them once it ends", async () => {
+    vi.useFakeTimers();
+    let current = job();
+    vi.mocked(jobsApi.list).mockImplementation(async (params) =>
+      params?.kind === "assistant.library-context-analysis" ? [current] : [],
+    );
+    renderView();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText("Coverage refreshes when this run ends.")).toBeInTheDocument();
+    expect(assistantApi.getLibraryContextSummary).toHaveBeenCalledOnce();
+    expect(assistantApi.planModelTagging).toHaveBeenCalledOnce();
+
+    current = job({ progress_message: "Processed 90 of 120 tracks" });
+    await act(() => vi.advanceTimersByTimeAsync(1_500));
+    expect(screen.getByText("Processed 90 of 120 tracks")).toBeInTheDocument();
+
+    vi.mocked(assistantApi.getLibraryContextSummary).mockResolvedValue({
+      ...summary, full_tracks: 120, partial_tracks: 0, missing_tracks: 0, failed_tracks: 0,
+    });
+    current = job({ status: "succeeded" });
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText("100% ready for tagging")).toBeInTheDocument();
+    expect(assistantApi.getLibraryContextSummary).toHaveBeenCalledTimes(2);
+    expect(assistantApi.planModelTagging).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a failed summary while still showing the run", async () => {
+    vi.useFakeTimers();
+    vi.mocked(jobsApi.list).mockImplementation(async (params) =>
+      params?.kind === "assistant.library-context-analysis" ? [job()] : [],
+    );
+    vi.mocked(assistantApi.getLibraryContextSummary)
+      .mockRejectedValueOnce(new Error("Summary is unavailable."))
+      .mockResolvedValue(summary);
+    renderView();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByText("Summary is unavailable.")).toBeInTheDocument();
+    expect(screen.getByText("Processed 42 of 120 tracks")).toBeInTheDocument();
+
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(screen.queryByText("Summary is unavailable.")).not.toBeInTheDocument();
+    expect(screen.getByText("Library coverage")).toBeInTheDocument();
+  });
+
   it("shows the consolidated context coverage and restores durable progress", async () => {
     const running = job();
     vi.mocked(jobsApi.list).mockImplementation(async (params) =>

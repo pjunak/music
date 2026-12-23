@@ -12,6 +12,18 @@ export function isBackgroundJobActive(
   return job !== null && job !== undefined && ACTIVE_STATUSES.has(job.status);
 }
 
+/** Whether totals loaded alongside `loadedWith` still hold now that `latest` is
+ *  the newest run. They only change when a run ends, so views reload expensive
+ *  totals then instead of on every poll. `undefined` means nothing is loaded. */
+export function totalsAreCurrent(
+  loadedWith: BackgroundJob | null | undefined,
+  latest: BackgroundJob | null,
+): boolean {
+  if (loadedWith === undefined) return false;
+  if (latest === null || isBackgroundJobActive(latest)) return true;
+  return loadedWith?.id === latest.id && !isBackgroundJobActive(loadedWith);
+}
+
 export function readableBackgroundJobError(
   error: string | null,
   fallback: string,

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import type { BackgroundJob, LibraryContextSummary } from "@/core/api";
@@ -10,6 +10,7 @@ import {
   formatAnalysisTime,
   isAnalysisJobActive,
 } from "./analysisJobs";
+import { totalsAreCurrent } from "./backgroundJobs";
 import { LibraryAnalyzerPanel } from "./LibraryAnalyzerPanel";
 import { ModelTaggingPanel } from "./ModelTaggingPanel";
 
@@ -22,6 +23,10 @@ export function LibraryAnalysisView() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
+  // Counts finished analyses, so the tagging plan can follow new context.
+  const [contextRevision, setContextRevision] = useState(0);
+  // The newest run when the summary was loaded; undefined until it is.
+  const summaryJob = useRef<BackgroundJob | null | undefined>(undefined);
 
   useEffect(() => {
     let disposed = false;
@@ -30,13 +35,18 @@ export function LibraryAnalysisView() {
     async function poll(initial: boolean) {
       if (initial) setLoading(true);
       try {
-        const [nextHistory, nextSummary] = await Promise.all([
-          jobsApi.list({ kind: LIBRARY_CONTEXT_JOB_KIND, limit: 10 }),
-          assistantApi.getLibraryContextSummary(),
-        ]);
+        const nextHistory = await jobsApi.list({ kind: LIBRARY_CONTEXT_JOB_KIND, limit: 10 });
         if (disposed) return;
         setHistory(nextHistory);
-        setSummary(nextSummary);
+        // The summary reads every stored analysis, so it is not polled.
+        const latest = nextHistory[0] ?? null;
+        if (!totalsAreCurrent(summaryJob.current, latest)) {
+          const nextSummary = await assistantApi.getLibraryContextSummary();
+          if (disposed) return;
+          setSummary(nextSummary);
+          if (summaryJob.current !== undefined) setContextRevision((value) => value + 1);
+          summaryJob.current = latest;
+        }
         setLoadError(null);
         timer = window.setTimeout(
           () => void poll(false),
@@ -145,7 +155,7 @@ export function LibraryAnalysisView() {
         onRetry={() => void retry()}
       />
 
-      <ModelTaggingPanel />
+      <ModelTaggingPanel contextRevision={contextRevision} />
 
       <section className="surface-card assistant-analysis-history">
         <div className="assistant-section-heading">

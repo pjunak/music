@@ -2,7 +2,7 @@ import { ModelTaggingRunControls } from "@/components/ModelTaggingRunControls";
 import { TaggingRunOutcome } from "./TaggingRunOutcome";
 import { TaggingRunExport } from "./TaggingRunExport";
 import { ModelBatchStatusPanel } from "@/components/ModelBatchStatusPanel";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { confirmDialog } from "@/components/confirmDialog";
@@ -17,7 +17,7 @@ import {
 } from "@/core/api";
 import { toast } from "@/core/toast";
 
-import { readableBackgroundJobError } from "./backgroundJobs";
+import { readableBackgroundJobError, totalsAreCurrent } from "./backgroundJobs";
 import { ProviderBoundaryPopover } from "./AssistantInfoPopover";
 import {
   MODEL_TAGGING_JOB_KIND,
@@ -53,7 +53,12 @@ function unavailableMessage(reasonCode: string | null): string {
   }
 }
 
-export function ModelTaggingPanel() {
+export function ModelTaggingPanel({
+  contextRevision = 0,
+}: {
+  /** Changes when a local analysis finishes, because the plan counts its context. */
+  contextRevision?: number;
+}) {
   const [availability, setAvailability] =
     useState<ModelTaggingAvailability | null>(null);
   const [job, setJob] = useState<BackgroundJob | null>(null);
@@ -67,44 +72,43 @@ export function ModelTaggingPanel() {
     useState<ModelTaggingContextPolicy>("include");
   const [refreshKey, setRefreshKey] = useState(0);
   const jobRef = useRef<BackgroundJob | null>(null);
+  const reload = useCallback(() => setRefreshKey((value) => value + 1), []);
 
   useEffect(() => {
     let disposed = false;
     let timer: number | undefined;
-    let lastPlanAt = 0;
-    let lastPlan: ModelTaggingAvailability | null = null;
+    // The newest run when the plan was loaded; undefined until it is.
+    let planJob: BackgroundJob | null | undefined;
 
     async function poll(initial: boolean) {
       if (initial) setLoading(true);
-      const [availabilityResult, historyResult] = await Promise.allSettled([
-        initial || lastPlan === null || Date.now() - lastPlanAt >= 30_000
-          ? assistantApi.planModelTagging({ type: "all" }, contextPolicy, force, limits, executionMode)
-          : Promise.resolve(lastPlan),
-        jobsApi.list({ kind: MODEL_TAGGING_JOB_KIND, limit: 1 }),
-      ]);
-      if (disposed) return;
-
       const errors: string[] = [];
-      if (availabilityResult.status === "fulfilled") {
-        if (lastPlan !== availabilityResult.value) lastPlanAt = Date.now();
-        lastPlan = availabilityResult.value;
-        setAvailability(availabilityResult.value);
-      } else {
-        errors.push(errorMessage(availabilityResult.reason));
+      try {
+        const history = await jobsApi.list({ kind: MODEL_TAGGING_JOB_KIND, limit: 1 });
+        if (disposed) return;
+        jobRef.current = history[0] ?? null;
+        setJob(jobRef.current);
+      } catch (error) {
+        if (disposed) return;
+        errors.push(errorMessage(error));
       }
-      if (historyResult.status === "fulfilled") {
-        const latestJob = historyResult.value[0] ?? null;
-        jobRef.current = latestJob;
-        setJob(latestJob);
-      } else {
-        errors.push(errorMessage(historyResult.reason));
+      // Planning reads every stored analysis, so it is not polled.
+      const latest = jobRef.current;
+      if (!totalsAreCurrent(planJob, latest)) {
+        try {
+          const plan = await assistantApi.planModelTagging(
+            { type: "all" }, contextPolicy, force, limits, executionMode,
+          );
+          if (disposed) return;
+          setAvailability(plan);
+          planJob = latest;
+        } catch (error) {
+          if (disposed) return;
+          errors.push(errorMessage(error));
+        }
       }
       setLoadError(errors.length > 0 ? [...new Set(errors)].join(" ") : null);
       setLoading(false);
-      const latest =
-        historyResult.status === "fulfilled"
-          ? historyResult.value[0]
-          : jobRef.current;
       timer = window.setTimeout(
         () => void poll(false),
         isModelTaggingJobActive(latest) ? 1500 : 30_000,
@@ -116,7 +120,7 @@ export function ModelTaggingPanel() {
       disposed = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [contextPolicy, executionMode, force, limits, refreshKey]);
+  }, [contextPolicy, contextRevision, executionMode, force, limits, refreshKey]);
 
   const active = isModelTaggingJobActive(job);
   const headingStatusClass = active && job !== null
@@ -223,7 +227,11 @@ export function ModelTaggingPanel() {
         </div>
       ) : null}
       <ModelTaggingRunControls limits={limits} onLimits={setLimits} mode={executionMode} onMode={setExecutionMode} batchAvailable={availability?.batch_available ?? false} />
-      <ModelBatchStatusPanel id={availability?.pending_batch_id ?? (typeof job?.result?.batch_id === "string" ? job.result.batch_id : null)} />
+      <ModelBatchStatusPanel
+        id={availability?.pending_batch_id ?? (typeof job?.result?.batch_id === "string" ? job.result.batch_id : null)}
+        // A pending batch blocks new runs, so plan again once it is collected.
+        onFinished={availability?.pending_batch_id ? reload : undefined}
+      />
       {loading && availability === null && job === null ? (
         <p className="muted">Checking the mood tagging model…</p>
       ) : null}

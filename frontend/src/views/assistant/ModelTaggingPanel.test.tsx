@@ -1,7 +1,7 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type * as ApiModule from "@/core/api";
 import type {
@@ -17,6 +17,7 @@ vi.mock("@/core/api", async (importActual) => {
       ...actual.assistantApi,
       planModelTagging: vi.fn(),
       startModelTagging: vi.fn(),
+      getModelBatch: vi.fn(),
     },
     jobsApi: {
       list: vi.fn(),
@@ -118,7 +119,43 @@ beforeEach(() => {
   vi.mocked(confirmDialog).mockResolvedValue(true);
 });
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe("ModelTaggingPanel", () => {
+  it("plans on open and after a run ends, not on every poll", async () => {
+    vi.useFakeTimers();
+    let current = taggingJob();
+    vi.mocked(jobsApi.list).mockImplementation(async () => [current]);
+    renderPanel();
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+    expect(assistantApi.planModelTagging).toHaveBeenCalledOnce();
+
+    current = taggingJob({ status: "succeeded" });
+    await act(() => vi.advanceTimersByTimeAsync(5 * 60_000));
+    expect(assistantApi.planModelTagging).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows a new run once the pending batch is collected", async () => {
+    vi.useFakeTimers();
+    const batch = { id: "batch-run", input_file_id: null, remote_batch_id: null, result: null };
+    vi.mocked(assistantApi.planModelTagging).mockResolvedValue({
+      ...availability, available: false, reason_code: "model_batch_pending", pending_batch_id: "batch-run",
+    });
+    vi.mocked(assistantApi.getModelBatch).mockResolvedValue({ ...batch, state: "submitted" });
+    renderPanel();
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByText(/Collect or cancel the pending batch/)).toBeInTheDocument();
+    expect(assistantApi.planModelTagging).toHaveBeenCalledOnce();
+
+    vi.mocked(assistantApi.getModelBatch).mockResolvedValue({ ...batch, state: "completed" });
+    vi.mocked(assistantApi.planModelTagging).mockResolvedValue(availability);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(screen.getByRole("button", { name: "Suggest tags for 40 tracks" })).toBeInTheDocument();
+    expect(assistantApi.planModelTagging).toHaveBeenCalledTimes(2);
+  });
+
   it("explains an oversized vocabulary and prevents starting a paid run", async () => {
     vi.mocked(assistantApi.planModelTagging).mockResolvedValue({
       ...availability,

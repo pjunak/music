@@ -15,7 +15,11 @@ function resultCount(value: unknown): number {
     : 0;
 }
 
-export function ModelBatchStatusPanel({ id }: { id: string | null }) {
+export function ModelBatchStatusPanel({ id, onFinished }: {
+  id: string | null;
+  /** Called when the batch is read in its final state. Pass a stable function. */
+  onFinished?: (() => void) | undefined;
+}) {
   const [status, setStatus] = useState<ModelBatchStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -44,6 +48,7 @@ export function ModelBatchStatusPanel({ id }: { id: string | null }) {
           setStatus(next);
           setError(null);
           terminal = TERMINAL.has(next.state);
+          if (terminal) onFinished?.();
         }
       } catch (caught) {
         if (!disposed) setError(caught instanceof Error ? caught.message : "Could not read the batch.");
@@ -52,7 +57,7 @@ export function ModelBatchStatusPanel({ id }: { id: string | null }) {
     };
     void poll();
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [id, refresh]);
+  }, [id, onFinished, refresh]);
 
   async function act(cancel: boolean, abandon = false) {
     const startedGeneration = generation.current;

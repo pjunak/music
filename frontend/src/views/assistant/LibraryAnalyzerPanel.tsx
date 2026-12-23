@@ -529,7 +529,9 @@ export function LibraryAnalyzerPanel({
             </div>
           </div>
           <p className="assistant-context-coverage-updated">
-            Updated {formatAnalysisTime(summary.last_updated_at)}
+            {active
+              ? "Coverage refreshes when this run ends."
+              : `Updated ${formatAnalysisTime(summary.last_updated_at)}`}
           </p>
         </div>
       ) : null}
