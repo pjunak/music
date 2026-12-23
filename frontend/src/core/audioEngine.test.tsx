@@ -122,7 +122,8 @@ it("keeps local guest audio quiet on the wire and qualifies active output action
   send.mockRestore();
 });
 
-it("discards a delayed end on a reused element and schedules audio without frames", async () => {
+/** The real engine on stubbed audio, playing track 1 as this device's output. */
+async function playingEngine() {
   const { PlaybackEngine } = await vi.importActual<typeof PlaybackModule>("./playbackEngine");
   const engine = new PlaybackEngine();
   const ramps = vi.fn();
@@ -141,22 +142,27 @@ it("discards a delayed end on a reused element and schedules audio without frame
   }
   vi.stubGlobal("AudioContext", AudioGraph);
   vi.stubGlobal("requestAnimationFrame", frame);
+  const media = () => {
+    const audio = new Audio();
+    audio.pause = vi.fn();
+    audio.load = vi.fn();
+    audio.play = vi.fn().mockResolvedValue(undefined);
+    return audio;
+  };
+  const first = media();
+  const ended = vi.fn();
+  const report = vi.fn();
+  engine.setAmbientElements(first, media());
+  engine.setInterruptElement(media());
+  engine.setHandlers({ onSkipNext: ended, onPositionReport: report, onInterruptSkipNext: vi.fn() });
+  const state = playerState(0);
+  engine.applyState(state, true);
+  return { engine, state, first, ended, report, ramps, frame };
+}
+
+it("discards a delayed end on a reused element and schedules audio without frames", async () => {
+  const { engine, state, first, ended, report, ramps, frame } = await playingEngine();
   try {
-    const media = () => {
-      const audio = new Audio();
-      audio.pause = vi.fn();
-      audio.load = vi.fn();
-      audio.play = vi.fn().mockResolvedValue(undefined);
-      return audio;
-    };
-    const first = media();
-    const ended = vi.fn();
-    const report = vi.fn();
-    engine.setAmbientElements(first, media());
-    engine.setInterruptElement(media());
-    engine.setHandlers({ onSkipNext: ended, onPositionReport: report, onInterruptSkipNext: vi.fn() });
-    const state = playerState(0);
-    engine.applyState(state, true);
     const stale = first.onended;
     engine.applyState({ ...state, position_epoch: 1 }, true);
     first.currentTime = 3;
@@ -176,6 +182,36 @@ it("discards a delayed end on a reused element and schedules audio without frame
     expect(frame).not.toHaveBeenCalled();
   } finally {
     engine.destroy();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("advances an ended track whose end event never arrived", async () => {
+  vi.useFakeTimers();
+  const { engine, state, first, ended } = await playingEngine();
+  const paused = vi.spyOn(first, "paused", "get").mockReturnValue(true);
+  const atEnd = vi.spyOn(first, "ended", "get").mockReturnValue(false);
+  try {
+    // Paused mid-track is not the end.
+    vi.advanceTimersByTime(20_000);
+    expect(ended).not.toHaveBeenCalled();
+    // At its end a browser reports the element as ended and paused alike.
+    atEnd.mockReturnValue(true);
+    vi.advanceTimersByTime(20_000);
+    expect(ended).toHaveBeenCalledWith(1, 0);
+    // The next track clears the element, so nothing skips it.
+    paused.mockReturnValue(false);
+    atEnd.mockReturnValue(false);
+    engine.applyState({
+      ...state, position_epoch: 1,
+      ambient: { ...state.ambient, current_track_id: 2 },
+    }, true);
+    ended.mockClear();
+    vi.advanceTimersByTime(20_000);
+    expect(ended).not.toHaveBeenCalled();
+  } finally {
+    engine.destroy();
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   }
 });

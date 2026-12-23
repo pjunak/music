@@ -954,12 +954,12 @@ export class PlaybackEngine {
     this.onPositionReport(Math.floor(ms), current.trackId, current.epoch);
   }
 
-  /** Stall backstop. Fires a queue-advance when the current ambient element
-   *  has reached the tail of the track but isn't progressing — the case where
-   *  a flaky browser never delivers `ended`. Requires two consecutive
-   *  no-progress polls inside the end window, so healthy playback (which is
-   *  still advancing right up to the real `ended`) never trips it and never
-   *  loses its final second. */
+  /** End backstop. Fires a queue-advance when the current ambient element is
+   *  done but the queue hasn't moved: either the element says it ended and the
+   *  event or its message got lost, or a flaky browser stops at the tail
+   *  without ending. The tail case requires two consecutive no-progress polls
+   *  inside the end window, so healthy playback (which is still advancing right
+   *  up to the real `ended`) never trips it and never loses its final second. */
   private maybeAdvanceAtEnd(): void {
     if (this.lastInterruptId !== null) {
       this.endStallTime = -1;
@@ -967,6 +967,12 @@ export class PlaybackEngine {
     }
     const ch = this.currentChannel();
     const el = ch?.el;
+    if (el?.ended) {
+      // Checked before `paused`: an element that played to its end is both.
+      this.endStallTime = -1;
+      this.fireAmbientAdvance();
+      return;
+    }
     if (!el || el.paused) {
       this.endStallTime = -1;
       return;
