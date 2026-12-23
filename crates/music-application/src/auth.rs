@@ -132,10 +132,19 @@ pub enum SessionLookup {
     Missing,
 }
 
+/// Whether a lookup counts as use. Use restarts the session lifetime.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum SessionTouch {
     UpdateLastSeen,
     PreserveLastSeen,
+}
+
+/// How a lookup that counts as use renews its session.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct SessionRenewal {
+    pub expires_at: UnixSeconds,
+    /// A session seen this recently is left unchanged to save writes.
+    pub throttle: Duration,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -162,8 +171,7 @@ pub trait AuthRepository: Send + Sync + 'static {
         &'a self,
         token: &'a str,
         now: UnixSeconds,
-        touch: SessionTouch,
-        last_seen_throttle: Duration,
+        renewal: Option<SessionRenewal>,
     ) -> AuthFuture<'a, SessionLookup>;
 
     fn delete_sessions_for_user(&self, user_id: i64) -> AuthFuture<'_, u64>;
@@ -343,8 +351,15 @@ where
             .clock
             .now()
             .map_err(|source| AuthServiceError::dependency("system clock", source))?;
+        let renewal = match touch {
+            SessionTouch::UpdateLastSeen => Some(SessionRenewal {
+                expires_at: now.checked_add_days(self.config.session_ttl_days)?,
+                throttle: self.config.last_seen_throttle,
+            }),
+            SessionTouch::PreserveLastSeen => None,
+        };
         self.repository
-            .lookup_session(token, now, touch, self.config.last_seen_throttle)
+            .lookup_session(token, now, renewal)
             .await
             .map_err(|source| AuthServiceError::dependency("session lookup", source))
     }

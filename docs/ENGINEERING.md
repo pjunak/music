@@ -40,6 +40,10 @@ is selected using [the validation matrix](VALIDATION.md).
   path.
 - The shell renders immediately. Protected route content owns its loading and
   login state; do not reintroduce redirect loops or a full-shell auth block.
+- Use restarts a session's lifetime (`SESSION_TTL_DAYS`), at most once a minute:
+  authenticated HTTP requests and opening a WebSocket count, the periodic WS re-check
+  does not. `/api/auth/me` and the WebSocket upgrade send the cookie again because
+  browsers drop their copy after its original `Max-Age`.
 - Sessions are opaque, random, database-backed tokens. Do not add a signing
   secret or hard-code the cookie name.
 - Store only domain-separated session hashes and independent random management

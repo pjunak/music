@@ -1,8 +1,6 @@
-use std::time::Duration;
-
 use music_application::auth::{
     AuthFuture, AuthRepository, DependencyError, PasswordHash, PasswordVerifier,
-    RevokeSessionOutcome, SessionLookup, SessionTouch, StoredSessionSummary, UnixSeconds,
+    RevokeSessionOutcome, SessionLookup, SessionRenewal, StoredSessionSummary, UnixSeconds,
     UserCredentialRecord, UserInfo,
 };
 use sha2::{Digest, Sha256};
@@ -148,8 +146,7 @@ impl AuthRepository for SqliteStorage {
         &'a self,
         token: &'a str,
         now: UnixSeconds,
-        touch: SessionTouch,
-        last_seen_throttle: Duration,
+        renewal: Option<SessionRenewal>,
     ) -> AuthFuture<'a, SessionLookup> {
         Box::pin(async move {
             let token_hash = session_token_hash(token);
@@ -167,7 +164,7 @@ impl AuthRepository for SqliteStorage {
             let Some(row) = row else {
                 return Ok(SessionLookup::Missing);
             };
-            let expires_at = required_epoch(&row, "expires_at_epoch")?;
+            let mut expires_at = required_epoch(&row, "expires_at_epoch")?;
             if expires_at <= now {
                 let _admission = self.write_gate.lock().await;
                 sqlx::query("DELETE FROM auth_sessions WHERE token_hash = ?")
@@ -183,17 +180,19 @@ impl AuthRepository for SqliteStorage {
             else {
                 return Ok(SessionLookup::Missing);
             };
-            if touch == SessionTouch::UpdateLastSeen {
+            if let Some(renewal) = renewal {
                 let last_seen = required_epoch(&row, "last_seen_epoch")?;
                 let throttle_seconds =
-                    i64::try_from(last_seen_throttle.as_secs()).unwrap_or(i64::MAX);
+                    i64::try_from(renewal.throttle.as_secs()).unwrap_or(i64::MAX);
                 if now.get().saturating_sub(last_seen.get()) > throttle_seconds {
                     let _admission = self.write_gate.lock().await;
                     let result = sqlx::query(
-                        "UPDATE auth_sessions SET last_seen = datetime(?, 'unixepoch') \
+                        "UPDATE auth_sessions SET last_seen = datetime(?, 'unixepoch'), \
+                                expires_at = datetime(?, 'unixepoch') \
                          WHERE token_hash = ? AND unixepoch(expires_at) > ?",
                     )
                     .bind(now.get())
+                    .bind(renewal.expires_at.get())
                     .bind(&token_hash)
                     .bind(now.get())
                     .execute(&self.pool)
@@ -202,6 +201,7 @@ impl AuthRepository for SqliteStorage {
                     if result.rows_affected() == 0 {
                         return Ok(SessionLookup::Missing);
                     }
+                    expires_at = renewal.expires_at;
                 }
             }
             Ok(SessionLookup::Authenticated {
@@ -310,12 +310,13 @@ fn box_sqlx(source: sqlx::Error) -> DependencyError {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use std::time::Duration;
 
     use music_application::auth::{
         AuthClock, AuthRepository, AuthService, AuthServiceConfig, PasswordVerifier,
-        RevokeSessionOutcome, SecretSessionToken, SessionLookup, SessionTokenSource, SessionTouch,
-        UnixSeconds,
+        RevokeSessionOutcome, SecretSessionToken, SessionLookup, SessionRenewal,
+        SessionTokenSource, SessionTouch, UnixSeconds,
     };
     use tempfile::tempdir;
 
@@ -339,6 +340,21 @@ mod tests {
     impl AuthClock for FixedClock {
         fn now(&self) -> Result<UnixSeconds, music_application::auth::DependencyError> {
             Ok(UnixSeconds::new(1_800_000_000))
+        }
+    }
+
+    #[derive(Debug)]
+    struct SettableClock(AtomicI64);
+
+    impl SettableClock {
+        fn set_day(&self, day: i64) {
+            self.0.store(day * 86_400, Ordering::SeqCst);
+        }
+    }
+
+    impl AuthClock for SettableClock {
+        fn now(&self) -> Result<UnixSeconds, music_application::auth::DependencyError> {
+            Ok(UnixSeconds::new(self.0.load(Ordering::SeqCst)))
         }
     }
 
@@ -422,8 +438,7 @@ mod tests {
                 storage.as_ref(),
                 "expired-token",
                 UnixSeconds::new(1_800_000_000),
-                SessionTouch::PreserveLastSeen,
-                Duration::from_secs(60),
+                None,
             )
             .await?,
             SessionLookup::Expired
@@ -433,8 +448,7 @@ mod tests {
                 storage.as_ref(),
                 "expired-token",
                 UnixSeconds::new(1_800_000_000),
-                SessionTouch::PreserveLastSeen,
-                Duration::from_secs(60),
+                None,
             )
             .await?,
             SessionLookup::Missing
@@ -483,12 +497,7 @@ mod tests {
             for invalid_bearer in [session_id, digest] {
                 assert_eq!(
                     storage
-                        .lookup_session(
-                            invalid_bearer,
-                            UnixSeconds::new(1_800_000_000),
-                            SessionTouch::PreserveLastSeen,
-                            Duration::from_secs(60)
-                        )
+                        .lookup_session(invalid_bearer, UnixSeconds::new(1_800_000_000), None)
                         .await?,
                     SessionLookup::Missing
                 );
@@ -545,12 +554,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .lookup_session(
-                    first,
-                    UnixSeconds::new(1_800_000_000),
-                    SessionTouch::PreserveLastSeen,
-                    Duration::from_secs(60)
-                )
+                .lookup_session(first, UnixSeconds::new(1_800_000_000), None)
                 .await?,
             SessionLookup::Missing
         );
@@ -559,13 +563,67 @@ mod tests {
                 .lookup_session(
                     second,
                     UnixSeconds::new(1_800_000_000),
-                    SessionTouch::UpdateLastSeen,
-                    Duration::from_secs(60)
+                    Some(SessionRenewal {
+                        expires_at: UnixSeconds::new(1_900_000_000),
+                        throttle: Duration::from_secs(60),
+                    })
                 )
                 .await?,
             SessionLookup::Authenticated { .. }
         ));
         storage.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn use_restarts_the_session_lifetime_and_checks_do_not()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (_directory, storage) = test_storage().await?;
+        storage
+            .create_user("operator", super::DUMMY_PASSWORD_HASH, UnixSeconds::new(0))
+            .await?;
+        let clock = Arc::new(SettableClock(AtomicI64::new(0)));
+        let service = AuthService::new(
+            Arc::clone(&storage),
+            Arc::new(Argon2PasswordVerifier),
+            Arc::new(FixedToken),
+            Arc::clone(&clock),
+            AuthServiceConfig::new(30)?,
+        );
+        let login = service
+            .login("operator", "rewrite-fixture-password")
+            .await?;
+        let token = login.token.expose_secret();
+        let valid_until_day = |lookup| match lookup {
+            SessionLookup::Authenticated { expires_at, .. } => Some(expires_at.get() / 86_400),
+            SessionLookup::Expired | SessionLookup::Missing => None,
+        };
+
+        clock.set_day(20);
+        let checked = service
+            .authenticate(token, SessionTouch::PreserveLastSeen)
+            .await?;
+        assert_eq!(valid_until_day(checked), Some(30));
+        let used = service
+            .authenticate(token, SessionTouch::UpdateLastSeen)
+            .await?;
+        assert_eq!(valid_until_day(used), Some(50));
+
+        // Past the original expiry, and the renewal was stored.
+        clock.set_day(49);
+        let checked = service
+            .authenticate(token, SessionTouch::PreserveLastSeen)
+            .await?;
+        assert_eq!(valid_until_day(checked), Some(50));
+
+        // An expired session cannot be used to renew itself.
+        clock.set_day(50);
+        assert_eq!(
+            service
+                .authenticate(token, SessionTouch::UpdateLastSeen)
+                .await?,
+            SessionLookup::Expired
+        );
         Ok(())
     }
 
@@ -605,8 +663,7 @@ mod tests {
                     storage.as_ref(),
                     token,
                     UnixSeconds::new(1_800_000_000),
-                    SessionTouch::PreserveLastSeen,
-                    Duration::from_secs(60),
+                    None,
                 )
                 .await?,
                 SessionLookup::Missing
@@ -632,8 +689,7 @@ mod tests {
                 storage.as_ref(),
                 "preserved-token",
                 UnixSeconds::new(1_800_000_000),
-                SessionTouch::PreserveLastSeen,
-                Duration::from_secs(60),
+                None,
             )
             .await?,
             SessionLookup::Authenticated { .. }

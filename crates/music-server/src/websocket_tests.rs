@@ -3,10 +3,10 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, to_bytes};
-use axum::http::header::COOKIE;
+use axum::http::header::{COOKIE, SET_COOKIE};
 use axum::http::{HeaderValue, Request, StatusCode};
 use futures_util::{SinkExt, StreamExt};
 use music_application::auth::{AuthRepository, UnixSeconds};
@@ -29,6 +29,15 @@ fn runtime_config(root: &Path) -> Result<AppConfig, RuntimeError> {
 }
 
 async fn seed_session(root: &Path, token: &str) -> Result<(), Box<dyn Error>> {
+    seed_session_between(root, token, 1_800_000_000, 4_000_000_000).await
+}
+
+async fn seed_session_between(
+    root: &Path,
+    token: &str,
+    created_at: i64,
+    expires_at: i64,
+) -> Result<(), Box<dyn Error>> {
     let storage = SqliteStorage::open(SqliteStorageOptions::new(root.join("app.db"))).await?;
     let user_id = storage
         .create_user(
@@ -41,8 +50,8 @@ async fn seed_session(root: &Path, token: &str) -> Result<(), Box<dyn Error>> {
         &storage,
         user_id,
         token,
-        UnixSeconds::new(1_800_000_000),
-        UnixSeconds::new(4_000_000_000),
+        UnixSeconds::new(created_at),
+        UnixSeconds::new(expires_at),
     )
     .await
     .map_err(|error| -> Box<dyn Error> { error })?;
@@ -361,6 +370,90 @@ async fn silent_output_is_dropped_and_leaves_the_active_outputs() -> Result<(), 
     assert!(dropped.connected_devices.is_empty());
 
     drop(tv);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    Ok(())
+}
+
+fn unix_now() -> Result<i64, Box<dyn Error>> {
+    Ok(i64::try_from(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    )?)
+}
+
+#[tokio::test]
+async fn opening_a_socket_renews_the_session_and_its_browser_cookie() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempdir()?;
+    let token = "renewed-test-session-token";
+    let now = unix_now()?;
+    // One hour before a 30-day session would run out.
+    seed_session_between(directory.path(), token, now - 2_588_400, now + 3_600).await?;
+    let runtime = AppRuntime::start(runtime_config(directory.path())?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(runtime.run(listener, async move {
+        let _ = shutdown_rx.await;
+        Ok(())
+    }));
+
+    let (guest, response) = connect_async(format!("ws://{address}/api/ws")).await?;
+    assert!(response.headers().get(SET_COOKIE).is_none());
+    drop(guest);
+
+    let mut request = format!("ws://{address}/api/ws").into_client_request()?;
+    request.headers_mut().insert(
+        COOKIE,
+        HeaderValue::from_str(&format!("music_session={token}"))?,
+    );
+    let (socket, response) = connect_async(request).await?;
+    let cookie = response.headers()[SET_COOKIE].to_str()?;
+    assert!(cookie.starts_with(&format!("music_session={token}; Max-Age=2592000;")));
+    drop(socket);
+
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server).await???;
+    let storage =
+        SqliteStorage::open(SqliteStorageOptions::new(directory.path().join("app.db"))).await?;
+    let sessions = AuthRepository::list_sessions(&storage, 1, token)
+        .await
+        .map_err(|error| -> Box<dyn Error> { error })?;
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].last_seen.get() >= now);
+    assert!(sessions[0].expires_at.get() >= now + 2_592_000);
+    storage.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_open_socket_is_told_when_its_unused_session_expires() -> Result<(), Box<dyn Error>> {
+    let directory = tempdir()?;
+    let token = "expiring-test-session-token";
+    let now = unix_now()?;
+    // Seen just now, so opening the socket leaves the expiry alone.
+    seed_session_between(directory.path(), token, now, now + 4).await?;
+    let runtime = AppRuntime::start(runtime_config(directory.path())?).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let server = tokio::spawn(runtime.run(listener, async move {
+        let _ = shutdown_rx.await;
+        Ok(())
+    }));
+    let mut socket = connect_with_cookie(address, &format!("music_session={token}")).await?;
+    let code = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let ServerMessage::Error { code, .. } = next_protocol_message(&mut socket).await? {
+                return Ok::<_, Box<dyn Error>>(code);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(code, Some(ErrorCode::SessionExpired));
+    assert!(unix_now()? >= now + 4);
+
+    drop(socket);
     let _ = shutdown_tx.send(());
     tokio::time::timeout(Duration::from_secs(5), server).await???;
     Ok(())

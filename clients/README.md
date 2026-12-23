@@ -320,7 +320,8 @@ local `file:` pages, are rejected; serve controller pages from an allowed HTTP(S
 origin. Native clients may omit Origin; session and mutation permissions still apply.
 
 Server schema 11 revokes legacy sessions once. Authenticated clients sign in again
-and keep handling the configured session cookie as an opaque value. Guest outputs
+and keep handling the configured session cookie as an opaque value. Using it extends the
+session; `/api/auth/me` and the WebSocket upgrade may return the same cookie again. Guest outputs
 need no login. No WebSocket message or playback DTO changes are required.
 Deployments may still enforce an explicit WebSocket `Origin` allowlist. The browser autoplay
 policy remains the practical gotcha: audio will not start until a user gesture, which the

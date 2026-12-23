@@ -141,6 +141,15 @@ impl RuntimeAuth {
         }
     }
 
+    /// The session cookie with a full lifetime. Browsers drop their copy after
+    /// `Max-Age`, so the responses that open the app send it again.
+    pub(crate) fn session_cookie(
+        &self,
+        token: &SecretSessionToken,
+    ) -> Result<HeaderValue, ApiError> {
+        self.cookies.set_header(token)
+    }
+
     pub(crate) async fn authenticate(
         &self,
         token: &str,
@@ -315,8 +324,16 @@ async fn login(
             return Err(ApiError::internal());
         }
     };
-    let cookie = auth.cookies.set_header(&session.token)?;
-    let mut response = Json(UserInfoResponse::from(session.user)).into_response();
+    signed_in_response(&auth, session.user, &session.token)
+}
+
+fn signed_in_response(
+    auth: &RuntimeAuth,
+    user: UserInfo,
+    token: &SecretSessionToken,
+) -> Result<Response, ApiError> {
+    let cookie = auth.session_cookie(token)?;
+    let mut response = Json(UserInfoResponse::from(user)).into_response();
     response.headers_mut().append(SET_COOKIE, cookie);
     Ok(response)
 }
@@ -356,8 +373,12 @@ async fn logout(
     ),
     tag = "auth"
 )]
-async fn me(Operator(current): Operator) -> Result<Json<UserInfoResponse>, ApiError> {
-    Ok(Json(current.user.into()))
+async fn me(
+    State(state): State<HttpState>,
+    Operator(current): Operator,
+) -> Result<Response, ApiError> {
+    let auth = state.auth.ok_or_else(ApiError::service_unavailable)?;
+    signed_in_response(&auth, current.user, &current.token)
 }
 
 #[utoipa::path(
@@ -644,6 +665,8 @@ mod tests {
             )
             .await?;
         assert_eq!(me.status(), StatusCode::OK);
+        // Browsers drop the cookie after Max-Age, so opening the app restarts it.
+        assert_eq!(me.headers()[SET_COOKIE], set_cookie.as_str());
 
         let saved = router
             .clone()

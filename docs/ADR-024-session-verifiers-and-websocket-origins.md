@@ -33,6 +33,9 @@ Update 2026-10-15: the `token_prefix` alias and parameter name were removed.
 Session lists carry only `session_id`, and revocation is
 `DELETE /api/auth/sessions/{session_id}`.
 
+Update 2026-12-23: the lifetime is no longer fixed at sign-in. Use restarts it, as
+described in the [authentication contract](ENGINEERING.md#authentication).
+
 Schema 11 deliberately replaces the exact recognized legacy session table and
 invalidates its logins. Bootstrap preserves its normal verified pre-migration
 backup before making this change. Simply hashing still-valid legacy sessions

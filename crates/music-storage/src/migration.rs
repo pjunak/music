@@ -654,7 +654,7 @@ mod tests {
     async fn session_migration_revokes_unexpired_legacy_tokens_and_preserves_backup_and_accounts()
     -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         use crate::{SqliteStorage, SqliteStorageOptions, inspect_database};
-        use music_application::auth::{AuthRepository, SessionLookup, SessionTouch, UnixSeconds};
+        use music_application::auth::{AuthRepository, SessionLookup, UnixSeconds};
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("app.db");
         version_ten_fixture(&path).await?;
@@ -680,12 +680,7 @@ mod tests {
         );
         assert_eq!(
             storage
-                .lookup_session(
-                    legacy_token,
-                    UnixSeconds::new(1_800_000_000),
-                    SessionTouch::PreserveLastSeen,
-                    std::time::Duration::from_secs(60)
-                )
+                .lookup_session(legacy_token, UnixSeconds::new(1_800_000_000), None)
                 .await?,
             SessionLookup::Missing
         );
@@ -704,12 +699,7 @@ mod tests {
             .await?;
         assert!(matches!(
             storage
-                .lookup_session(
-                    "fresh-bearer-cookie",
-                    UnixSeconds::new(1_800_000_001),
-                    SessionTouch::PreserveLastSeen,
-                    std::time::Duration::from_secs(60)
-                )
+                .lookup_session("fresh-bearer-cookie", UnixSeconds::new(1_800_000_001), None)
                 .await?,
             SessionLookup::Authenticated { .. }
         ));

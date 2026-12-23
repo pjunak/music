@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
+use axum::http::header::SET_COOKIE;
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -139,10 +140,20 @@ pub async fn websocket_upgrade(
         return upgrade.on_upgrade(unavailable_session).into_response();
     };
     let initial_session =
-        match optional_session(&state, &headers, SessionTouch::PreserveLastSeen).await {
+        match optional_session(&state, &headers, SessionTouch::UpdateLastSeen).await {
             Ok(session) => session,
             Err(error) => return error.into_response(),
         };
+    let session_cookie = match state
+        .auth
+        .as_ref()
+        .zip(initial_session.as_ref())
+        .map(|(auth, session)| auth.session_cookie(&session.token))
+        .transpose()
+    {
+        Ok(cookie) => cookie,
+        Err(error) => return error.into_response(),
+    };
     let services = WebsocketServices {
         catalog: catalog_commands(&state, &playback),
         playback,
@@ -150,11 +161,15 @@ pub async fn websocket_upgrade(
         auth: state.auth.clone(),
         devices: state.devices.clone(),
     };
-    upgrade
+    let mut response = upgrade
         .max_message_size(MAX_WEBSOCKET_MESSAGE_BYTES)
         .max_frame_size(MAX_WEBSOCKET_MESSAGE_BYTES)
         .on_upgrade(move |socket| websocket_session(socket, services, initial_session))
-        .into_response()
+        .into_response();
+    if let Some(cookie) = session_cookie {
+        response.headers_mut().append(SET_COOKIE, cookie);
+    }
+    response
 }
 
 /// Catalog-scoped actions need the library, mode and playlist owners.
@@ -783,17 +798,12 @@ async fn refresh_authorization(
             ));
         }
     };
-    if authorization
+    // Use elsewhere may have renewed the session since the last check, so a
+    // passed expiry only brings the database check forward.
+    let expiry_passed = authorization
         .expires_at
-        .is_some_and(|expires_at| now >= expires_at)
-    {
-        authorization.downgrade();
-        return Some((
-            "session expired — please sign in again",
-            ErrorCode::SessionExpired,
-        ));
-    }
-    if authorization.last_database_check.elapsed() < SESSION_RECHECK_INTERVAL {
+        .is_some_and(|expires_at| now >= expires_at);
+    if !expiry_passed && authorization.last_database_check.elapsed() < SESSION_RECHECK_INTERVAL {
         return None;
     }
     authorization.last_database_check = Instant::now();
