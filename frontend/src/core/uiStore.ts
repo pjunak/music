@@ -5,6 +5,8 @@ import { persist } from "zustand/middleware";
  *  fire-time fallback when no per-device override has been set. */
 export const DEFAULT_SFX_VOLUME = 0.8;
 
+const STORAGE_KEY = "music-ui";
+
 /** Stable per-install identity. Generated once and persisted, so the server
  *  can recognise this browser across refreshes/restarts while saved device
  *  settings and canonical volume stay attached. Falls back to a non-crypto id in
@@ -99,7 +101,7 @@ export const useUiStore = create<UiStore>()(
       setLibraryTreeWidth: (v) => set({ libraryTreeWidth: v }),
     }),
     {
-      name: "music-ui",
+      name: STORAGE_KEY,
       version: 1,
       // Only persist durable prefs. `forceLocalPlayback` is intentionally
       // omitted so it's session-only (no auto-resume on refresh).
@@ -123,3 +125,12 @@ export const useUiStore = create<UiStore>()(
     },
   ),
 );
+
+// `persist` writes only when something changes. Store a new browser's identity
+// right away, or each page load would register as another device and lose the
+// name, volume and output-by-default set for the previous one.
+try {
+  if (localStorage.getItem(STORAGE_KEY) === null) useUiStore.setState({});
+} catch (err) {
+  console.warn("[uiStore] this browser cannot keep its device identity", err);
+}
