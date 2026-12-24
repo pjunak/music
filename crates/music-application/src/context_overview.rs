@@ -1,29 +1,68 @@
-//! Analysis totals, one track's analysis and the evidence for planning a
-//! tagging run, each read without loading every stored timeline.
+//! Analysis totals, one track's analysis and the state an analysis run plans
+//! from, each read without loading every stored timeline.
 //!
-//! `LocalAnalysisService` answers the same questions from complete documents,
-//! which takes about a gigabyte of memory for 3,000 tracks. Its file belongs to
-//! the model certification, so an edit there makes every model role repeat its
-//! paid checks. Move its remaining callers here, and drop its `context_summary`
-//! and `context_detail`, with the next change that expires the certification.
+//! None of it reaches a model. Evidence for the models comes from
+//! `LocalAnalysisService`, whose file belongs to the model certification.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use music_domain::{IndexedTrack, TrackId};
+use serde_json::{Map, Value};
 
 use crate::assistant::{
-    AssistantFuture, ContextState, CurrentTrackContext, LOCAL_CONTEXT_ANALYZER_ID,
-    LOCAL_CONTEXT_IMPLEMENTATION_ID, LibraryContextPassSummary, LibraryContextSummary,
-    LocalAnalysisError, LocalAnalysisRepository, TrackContextDetail, VoiceAnalyzerStatus,
-    context_source_signature, parse_context_state,
+    AssistantFuture, LOCAL_CONTEXT_ANALYZER_ID, LOCAL_CONTEXT_IMPLEMENTATION_ID,
+    LocalAnalysisError, LocalAnalysisRepository, VoiceAnalyzerStatus, context_source_signature,
+    parse_context_state,
 };
 
-/// What the totals need to know about one stored analysis.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct LibraryContextPassSummary {
+    pub completed_tracks: usize,
+    pub failed_tracks: usize,
+    pub skipped_tracks: usize,
+    pub total_tracks: usize,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct LibraryContextSummary {
+    pub analyzer: String,
+    pub voice_analyzer: VoiceAnalyzerStatus,
+    pub audio_context: LibraryContextPassSummary,
+    pub voice_detection: LibraryContextPassSummary,
+    pub library_tracks: usize,
+    pub analyzed_tracks: usize,
+    pub full_tracks: usize,
+    pub partial_tracks: usize,
+    pub missing_tracks: usize,
+    pub failed_tracks: usize,
+    pub stale_tracks: usize,
+    pub last_updated_at_unix_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackContextDetail {
+    pub track_id: TrackId,
+    pub title: String,
+    pub artist: String,
+    pub status: String,
+    pub analyzer_id: String,
+    pub updated_at_unix_seconds: Option<i64>,
+    pub summary: Option<Map<String, Value>>,
+    pub timeline: Vec<Map<String, Value>>,
+    pub sections: Vec<Map<String, Value>>,
+    pub technical: Option<Map<String, Value>>,
+    pub stages: Option<Map<String, Value>>,
+    pub error: Option<String>,
+}
+
+/// What the totals and an analysis run need to know about one stored analysis.
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct ContextHeader {
     pub track_id: TrackId,
     pub source_signature: String,
+    pub job_id: String,
     pub completeness: String,
     pub voice_status: Option<String>,
     pub updated_at_unix_seconds: i64,
@@ -31,12 +70,6 @@ pub struct ContextHeader {
 
 pub trait ContextOverviewRepository: LocalAnalysisRepository {
     fn context_headers(&self) -> AssistantFuture<'_, Vec<ContextHeader>>;
-
-    /// One complete stored analysis.
-    fn context_state(&self, track_id: TrackId) -> AssistantFuture<'_, Option<ContextState>>;
-
-    /// Every stored analysis with an empty timeline and technical report.
-    fn context_evidence(&self) -> AssistantFuture<'_, Vec<ContextState>>;
 }
 
 #[derive(Debug, Clone)]
@@ -183,32 +216,6 @@ impl ContextOverviewService {
             detail.updated_at_unix_seconds = Some(state.updated_at_unix_seconds);
         }
         Ok(Some(detail))
-    }
-
-    /// The current analyses of these tracks as tagging evidence, which never
-    /// includes a timeline or technical report: both come back empty.
-    pub async fn current_evidence(
-        &self,
-        tracks: &[IndexedTrack],
-    ) -> Result<BTreeMap<TrackId, CurrentTrackContext>, LocalAnalysisError> {
-        let states = self
-            .repository
-            .context_evidence()
-            .await
-            .map_err(LocalAnalysisError::Dependency)?;
-        let states = by_track(states, |state| state.track_id);
-        let mut current = BTreeMap::new();
-        for track in tracks {
-            let signature = self.signature(track)?;
-            if let Some(context) = states
-                .get(&track.id)
-                .filter(|state| state.source_signature == signature)
-                .and_then(parse_context_state)
-            {
-                current.insert(track.id, context);
-            }
-        }
-        Ok(current)
     }
 
     fn signature(&self, track: &IndexedTrack) -> Result<String, LocalAnalysisError> {

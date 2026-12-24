@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use music_analysis::{
     AnalysisExecutor, AudioContextAnalyzer, AudioContextDocument, AudioContextError,
     AudioContextPerformance, VoiceAnalysisDocument, VoiceAnalysisError, VoiceBackend,
-    VoiceContextPreparation,
+    VoiceContextPreparation, VoiceWorkerFactory,
 };
 use music_application::assistant::{
     AssistantRepository, ContextState, ContextWrite, LIBRARY_CONTEXT_JOB_KIND,
     LOCAL_CONTEXT_ANALYZER_ID, LOCAL_CONTEXT_IMPLEMENTATION_ID, LocalAnalysisRepository,
-    context_source_signature,
+    VoiceAnalyzerStatus, context_source_signature,
 };
 use music_application::jobs::{
     JobRecord, JobService, JobStatus, SpawnedJobCoordinator, start_job_coordinator,
@@ -261,10 +261,8 @@ impl Fixture {
 
     async fn state(&self, index: usize) -> TestResult<ContextState> {
         self.storage
-            .context_states(LOCAL_CONTEXT_ANALYZER_ID)
+            .context_state(self.tracks[index].id)
             .await?
-            .into_iter()
-            .find(|state| state.track_id == self.tracks[index].id)
             .ok_or_else(|| "context missing".into())
     }
 
@@ -574,9 +572,7 @@ async fn forced_retry_reanalyzes_a_completed_recording_when_its_source_changed()
 
 #[tokio::test]
 async fn forced_retry_retries_failed_voice_without_rebuilding_factual_context() -> TestResult {
-    let Some(voice) = configured_voice()? else {
-        return Ok(());
-    };
+    let voice = failing_voice()?;
     let signature = voice
         .status
         .source_signature
@@ -626,11 +622,11 @@ async fn forced_retry_retries_failed_voice_without_rebuilding_factual_context() 
     let retried = fixture.state(0).await?;
     assert_eq!(retried.job_id, retry.id);
     let stages: Value = serde_json::from_str(&retried.stages_json)?;
-    assert_eq!(stages["voice"]["reason"], failed.stages["voice"]["reason"]);
+    assert_eq!(stages["voice"]["status"], "unavailable");
     let result = finished.result.as_ref().ok_or("missing result")?;
     assert_eq!(result["voice_performance"]["tracks_profiled"], 3);
-    // The deliberately invalid synthetic audio fails real decoding. It must stay a
-    // visible voice failure, never become a completed classification on retry.
+    // A failed attempt must stay a visible voice failure, never become a
+    // completed classification on retry.
     assert_eq!(result["passes"]["voice_detection"]["failed_tracks"], 3);
     assert_eq!(result["passes"]["voice_detection"]["completed_tracks"], 0);
     fixture.check_authored_state().await
@@ -638,9 +634,7 @@ async fn forced_retry_retries_failed_voice_without_rebuilding_factual_context() 
 
 #[tokio::test]
 async fn new_analysis_retries_only_failed_voice_without_repeating_current_facts() -> TestResult {
-    let Some(voice) = configured_voice()? else {
-        return Ok(());
-    };
+    let voice = failing_voice()?;
     let signature = voice
         .status
         .source_signature
@@ -713,9 +707,7 @@ async fn new_analysis_retries_only_failed_voice_without_repeating_current_facts(
     }
 
     // Force still requests a new factual pass, even for previous voice failures.
-    let coordinator = fixture
-        .start_with_voice(configured_voice()?.ok_or("voice fixture missing")?)
-        .await?;
+    let coordinator = fixture.start_with_voice(failing_voice()?).await?;
     let forced = coordinator
         .service
         .enqueue(LIBRARY_CONTEXT_JOB_KIND, fixture.parameters(true))
@@ -736,9 +728,14 @@ async fn new_analysis_retries_only_failed_voice_without_repeating_current_facts(
     fixture.check_authored_state().await
 }
 
-fn configured_voice() -> TestResult<Option<VoiceBackend>> {
+/// Voice detection that fails for every track: without the licensed model its
+/// worker cannot start, and with it the synthetic audio cannot be decoded.
+fn failing_voice() -> TestResult<VoiceBackend> {
     let Some(model) = std::env::var_os("MUSIC_TEST_VOICE_MODEL") else {
-        return Ok(None);
+        return Ok(VoiceBackend {
+            status: VoiceAnalyzerStatus::ready("a".repeat(64)),
+            worker_factory: Some(VoiceWorkerFactory::new("no-voice-model.pb", "ffmpeg")),
+        });
     };
     let ffmpeg = std::env::var_os("MUSIC_TEST_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
     let voice = VoiceBackend::initialize(Some(Path::new(&model)), ffmpeg);
@@ -746,14 +743,12 @@ fn configured_voice() -> TestResult<Option<VoiceBackend>> {
         voice.status.is_ready(),
         "explicit voice fixture must be ready"
     );
-    Ok(Some(voice))
+    Ok(voice)
 }
 
 #[tokio::test]
 async fn same_job_restart_keeps_voice_failures_without_repeating_the_attempt() -> TestResult {
-    let Some(voice) = configured_voice()? else {
-        return Ok(());
-    };
+    let voice = failing_voice()?;
     let signature = voice
         .status
         .source_signature
@@ -790,9 +785,7 @@ async fn same_job_restart_keeps_voice_failures_without_repeating_the_attempt() -
     );
     let failed = fixture.state(0).await?;
     fixture.analyzer.hold(None)?;
-    let resumed = fixture
-        .start_with_voice(configured_voice()?.ok_or("voice fixture missing")?)
-        .await?;
+    let resumed = fixture.start_with_voice(failing_voice()?).await?;
     let finished = wait_for(&resumed.service, &original.id, JobStatus::Succeeded).await?;
     stop(resumed).await?;
     assert_eq!(finished.attempts, 2);

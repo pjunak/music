@@ -338,6 +338,8 @@ and SQLite, with a controlled synthetic analyzer so interruption points are repe
   forced retry, now without repeating its factual pass. With `MUSIC_TEST_VOICE_MODEL` and FFmpeg configured, the real pinned
   voice worker processes deliberately invalid synthetic inputs; decoder failures stay
   visible and never become successful classifications. The explicit model must load.
+  Without the model its worker cannot start, which takes every track through the same
+  failure and retry path.
 
 The tests check call counts, exact retained context rows, visible failures, preserved
 manual tags and unchanged synthetic input files. The optional regression exercises

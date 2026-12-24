@@ -6,11 +6,11 @@ use axum::Json;
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use music_application::assistant::{
-    LIBRARY_CONTEXT_JOB_KIND, LibraryContextPassSummary, LibraryContextSummary, TrackContextDetail,
-    VoiceAnalyzerStatus,
-};
+use music_application::assistant::{LIBRARY_CONTEXT_JOB_KIND, VoiceAnalyzerStatus};
 use music_application::auth::UnixSeconds;
+use music_application::context_overview::{
+    LibraryContextPassSummary, LibraryContextSummary, TrackContextDetail,
+};
 use music_domain::TrackId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

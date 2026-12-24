@@ -351,7 +351,7 @@ impl ModelFeatureJobHandler {
             .collect::<Vec<_>>();
         let contexts = self
             .local_analysis
-            .current_contexts(&indexed)
+            .current_evidence(&indexed)
             .await
             .map_err(|error| JobHandlerError::caused_by("assistant_storage_failed", &error))?;
         let planned = scoped

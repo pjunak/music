@@ -5,7 +5,7 @@ use axum::http::StatusCode;
 use music_application::ErrorChain;
 use music_application::assistant::{
     AnalysisReviewDecision, AssistantService, AssistantServiceError, Confidence, EnergyCurve,
-    LocalAnalysisError,
+    LocalAnalysisError, LocalAnalysisService,
 };
 use music_application::context_overview::ContextOverviewService;
 use serde::{Deserialize, Serialize};
@@ -286,6 +286,13 @@ pub(super) fn service(state: &HttpState) -> Result<&AssistantService, ApiError> 
 pub(super) fn context_overview(state: &HttpState) -> Result<&ContextOverviewService, ApiError> {
     state
         .context_overview
+        .as_deref()
+        .ok_or_else(ApiError::service_unavailable)
+}
+
+pub(super) fn local_analysis(state: &HttpState) -> Result<&LocalAnalysisService, ApiError> {
+    state
+        .local_analysis
         .as_deref()
         .ok_or_else(ApiError::service_unavailable)
 }

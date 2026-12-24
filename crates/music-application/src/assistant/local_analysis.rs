@@ -228,47 +228,6 @@ impl VoiceAnalyzerStatus {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct LibraryContextPassSummary {
-    pub completed_tracks: usize,
-    pub failed_tracks: usize,
-    pub skipped_tracks: usize,
-    pub total_tracks: usize,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct LibraryContextSummary {
-    pub analyzer: String,
-    pub voice_analyzer: VoiceAnalyzerStatus,
-    pub audio_context: LibraryContextPassSummary,
-    pub voice_detection: LibraryContextPassSummary,
-    pub library_tracks: usize,
-    pub analyzed_tracks: usize,
-    pub full_tracks: usize,
-    pub partial_tracks: usize,
-    pub missing_tracks: usize,
-    pub failed_tracks: usize,
-    pub stale_tracks: usize,
-    pub last_updated_at_unix_seconds: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrackContextDetail {
-    pub track_id: TrackId,
-    pub title: String,
-    pub artist: String,
-    pub status: String,
-    pub analyzer_id: String,
-    pub updated_at_unix_seconds: Option<i64>,
-    pub summary: Option<Map<String, Value>>,
-    pub timeline: Vec<Map<String, Value>>,
-    pub sections: Vec<Map<String, Value>>,
-    pub technical: Option<Map<String, Value>>,
-    pub stages: Option<Map<String, Value>>,
-    pub error: Option<String>,
-}
-
 pub trait LocalAnalysisRepository: LibraryRepository {
     fn analysis_states<'a>(
         &'a self,
@@ -301,8 +260,11 @@ pub trait LocalAnalysisRepository: LibraryRepository {
         voice_signature: Option<&'a str>,
         profiles: &'a [ModelAnalysisWrite],
     ) -> AssistantFuture<'a, usize>;
-    fn context_states<'a>(&'a self, analyzer_id: &'a str)
-    -> AssistantFuture<'a, Vec<ContextState>>;
+    /// One complete stored analysis.
+    fn context_state(&self, track_id: TrackId) -> AssistantFuture<'_, Option<ContextState>>;
+    /// Every stored analysis with an empty timeline and technical report: the
+    /// timelines of 3,000 tracks take about a gigabyte of memory.
+    fn context_evidence(&self) -> AssistantFuture<'_, Vec<ContextState>>;
     fn store_context<'a>(
         &'a self,
         analyzer_id: &'a str,
@@ -373,46 +335,15 @@ impl LocalAnalysisService {
         }
     }
 
-    pub async fn context_summary(&self) -> Result<LibraryContextSummary, LocalAnalysisError> {
-        let (tracks, states, failures) = tokio::try_join!(
-            self.repository.all_tracks(),
-            self.repository.context_states(LOCAL_CONTEXT_ANALYZER_ID),
-            self.repository.analysis_failures(LOCAL_CONTEXT_ANALYZER_ID),
-        )
-        .map_err(LocalAnalysisError::Dependency)?;
-        summarize_context(&tracks, &states, &failures, &self.voice_analyzer)
-    }
-
-    pub async fn context_detail(
-        &self,
-        track_id: TrackId,
-    ) -> Result<Option<TrackContextDetail>, LocalAnalysisError> {
-        let (tracks, states, failures) = tokio::try_join!(
-            self.repository.all_tracks(),
-            self.repository.context_states(LOCAL_CONTEXT_ANALYZER_ID),
-            self.repository.analysis_failures(LOCAL_CONTEXT_ANALYZER_ID),
-        )
-        .map_err(LocalAnalysisError::Dependency)?;
-        let Some(track) = tracks.iter().find(|track| track.id == track_id) else {
-            return Ok(None);
-        };
-        let row = states.iter().find(|state| state.track_id == track_id);
-        let failure = failures.iter().find(|state| state.track_id == track_id);
-        Ok(Some(context_detail(
-            track,
-            row,
-            failure,
-            self.voice_analyzer.source_signature.as_deref(),
-        )?))
-    }
-
-    pub async fn current_contexts(
+    /// The current analyses of these tracks as evidence for a model, which never
+    /// includes a timeline or technical report: both come back empty.
+    pub async fn current_evidence(
         &self,
         tracks: &[IndexedTrack],
     ) -> Result<BTreeMap<TrackId, CurrentTrackContext>, LocalAnalysisError> {
         let states = self
             .repository
-            .context_states(LOCAL_CONTEXT_ANALYZER_ID)
+            .context_evidence()
             .await
             .map_err(LocalAnalysisError::Dependency)?
             .into_iter()
@@ -524,175 +455,6 @@ fn parse_object_array(value: &str) -> Option<Vec<Map<String, Value>>> {
         .iter()
         .map(|value| value.as_object().cloned())
         .collect()
-}
-
-fn summarize_context(
-    tracks: &[IndexedTrack],
-    states: &[ContextState],
-    failures: &[AnalysisFailureState],
-    voice_analyzer: &VoiceAnalyzerStatus,
-) -> Result<LibraryContextSummary, LocalAnalysisError> {
-    let states_by_track = states
-        .iter()
-        .map(|state| (state.track_id, state))
-        .collect::<BTreeMap<_, _>>();
-    let failures_by_track = failures
-        .iter()
-        .map(|failure| (failure.track_id, failure))
-        .collect::<BTreeMap<_, _>>();
-    let voice_signature = voice_analyzer.source_signature.as_deref();
-    let mut current = Vec::new();
-    let mut current_failures = Vec::new();
-    let mut stale_tracks = 0_usize;
-    for track in tracks {
-        let signature =
-            context_source_signature(track, LOCAL_CONTEXT_IMPLEMENTATION_ID, voice_signature)
-                .map_err(|_| LocalAnalysisError::InvalidSourceSignature)?;
-        let state = states_by_track.get(&track.id).copied();
-        let parsed = state
-            .filter(|state| state.source_signature == signature)
-            .and_then(parse_context_state);
-        let has_current = parsed.is_some();
-        if let (Some(state), Some(parsed)) = (state, parsed) {
-            current.push((state, parsed));
-        } else if state.is_some() {
-            stale_tracks = stale_tracks.saturating_add(1);
-        }
-        if !has_current
-            && let Some(failure) = failures_by_track.get(&track.id)
-            && failure.source_signature == signature
-        {
-            current_failures.push(*failure);
-        }
-    }
-    let full_tracks = current
-        .iter()
-        .filter(|(_, context)| context.completeness == "full")
-        .count();
-    let partial_tracks = current
-        .iter()
-        .filter(|(_, context)| context.completeness == "partial")
-        .count();
-    let voice_complete = current
-        .iter()
-        .filter(|(_, context)| {
-            voice_stage_status(context).is_some_and(|status| {
-                !matches!(status, "pending" | "unavailable" | "not_configured")
-            })
-        })
-        .count();
-    let voice_failed = current
-        .iter()
-        .filter(|(_, context)| voice_stage_status(context) == Some("unavailable"))
-        .count();
-    let voice_enabled = voice_analyzer.is_ready();
-    Ok(LibraryContextSummary {
-        analyzer: LOCAL_CONTEXT_ANALYZER_ID.to_owned(),
-        voice_analyzer: voice_analyzer.clone(),
-        audio_context: LibraryContextPassSummary {
-            completed_tracks: current.len(),
-            failed_tracks: current_failures.len(),
-            skipped_tracks: 0,
-            total_tracks: tracks.len(),
-            enabled: true,
-        },
-        voice_detection: LibraryContextPassSummary {
-            completed_tracks: if voice_enabled { voice_complete } else { 0 },
-            failed_tracks: if voice_enabled { voice_failed } else { 0 },
-            skipped_tracks: if voice_enabled { 0 } else { tracks.len() },
-            total_tracks: tracks.len(),
-            enabled: voice_enabled,
-        },
-        library_tracks: tracks.len(),
-        analyzed_tracks: current.len(),
-        full_tracks,
-        partial_tracks,
-        missing_tracks: tracks
-            .len()
-            .saturating_sub(current.len())
-            .saturating_sub(current_failures.len()),
-        failed_tracks: current_failures.len(),
-        stale_tracks,
-        last_updated_at_unix_seconds: current
-            .iter()
-            .map(|(state, _)| state.updated_at_unix_seconds)
-            .chain(
-                current_failures
-                    .iter()
-                    .map(|failure| failure.updated_at_unix_seconds),
-            )
-            .max(),
-    })
-}
-
-fn context_detail(
-    track: &IndexedTrack,
-    state: Option<&ContextState>,
-    failure: Option<&AnalysisFailureState>,
-    voice_signature: Option<&str>,
-) -> Result<TrackContextDetail, LocalAnalysisError> {
-    let signature =
-        context_source_signature(track, LOCAL_CONTEXT_IMPLEMENTATION_ID, voice_signature)
-            .map_err(|_| LocalAnalysisError::InvalidSourceSignature)?;
-    let parsed = state
-        .filter(|state| state.source_signature == signature)
-        .and_then(parse_context_state);
-    let title = if track.display_title.is_empty() {
-        track.metadata.title.clone()
-    } else {
-        track.display_title.clone()
-    };
-    if let Some(parsed) = parsed {
-        return Ok(TrackContextDetail {
-            track_id: track.id,
-            title,
-            artist: track.metadata.artist.clone(),
-            status: parsed.completeness.clone(),
-            analyzer_id: LOCAL_CONTEXT_ANALYZER_ID.to_owned(),
-            updated_at_unix_seconds: state.map(|state| state.updated_at_unix_seconds),
-            summary: Some(parsed.summary),
-            timeline: parsed.timeline,
-            sections: parsed.sections,
-            technical: Some(parsed.technical),
-            stages: Some(parsed.stages),
-            error: None,
-        });
-    }
-    let (status, error, updated_at) =
-        if let Some(failure) = failure.filter(|failure| failure.source_signature == signature) {
-            (
-                "failed",
-                Some(failure.error.clone()),
-                Some(failure.updated_at_unix_seconds),
-            )
-        } else if let Some(state) = state {
-            ("stale", None, Some(state.updated_at_unix_seconds))
-        } else {
-            ("missing", None, None)
-        };
-    Ok(TrackContextDetail {
-        track_id: track.id,
-        title,
-        artist: track.metadata.artist.clone(),
-        status: status.to_owned(),
-        analyzer_id: LOCAL_CONTEXT_ANALYZER_ID.to_owned(),
-        updated_at_unix_seconds: updated_at,
-        summary: None,
-        timeline: Vec::new(),
-        sections: Vec::new(),
-        technical: None,
-        stages: None,
-        error,
-    })
-}
-
-fn voice_stage_status(context: &CurrentTrackContext) -> Option<&str> {
-    context
-        .stages
-        .get("voice")
-        .and_then(Value::as_object)
-        .and_then(|stage| stage.get("status"))
-        .and_then(Value::as_str)
 }
 
 #[cfg(test)]

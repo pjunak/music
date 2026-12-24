@@ -17,7 +17,7 @@ impl ContextOverviewRepository for SqliteStorage {
     fn context_headers(&self) -> AssistantFuture<'_, Vec<ContextHeader>> {
         Box::pin(async move {
             let rows = sqlx::query(
-                "SELECT track_id, source_signature, completeness, \
+                "SELECT track_id, source_signature, job_id, completeness, \
                  json_extract(stages_json, '$.voice.status') AS voice_status, \
                  CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds \
                  FROM track_contexts WHERE analyzer_id = ?",
@@ -30,45 +30,11 @@ impl ContextOverviewRepository for SqliteStorage {
                     Ok(ContextHeader {
                         track_id: music_domain::TrackId::new(row.try_get("track_id")?)?,
                         source_signature: row.try_get("source_signature")?,
+                        job_id: row.try_get("job_id")?,
                         completeness: row.try_get("completeness")?,
                         voice_status: row.try_get("voice_status")?,
                         updated_at_unix_seconds: row.try_get("updated_at_unix_seconds")?,
                     })
-                })
-                .collect()
-        })
-    }
-
-    fn context_state(
-        &self,
-        track_id: music_domain::TrackId,
-    ) -> AssistantFuture<'_, Option<ContextState>> {
-        Box::pin(async move {
-            let row = sqlx::query(CONTEXT_OF_TRACK)
-                .bind(track_id.get())
-                .bind(LOCAL_CONTEXT_ANALYZER_ID)
-                .fetch_optional(&self.pool)
-                .await?;
-            row.map(|row| context_state_from_row(track_id, &row).map_err(box_storage))
-                .transpose()
-        })
-    }
-
-    fn context_evidence(&self) -> AssistantFuture<'_, Vec<ContextState>> {
-        Box::pin(async move {
-            let rows = sqlx::query(
-                "SELECT track_id, source_signature, job_id, completeness, summary_json, \
-                 '[]' AS timeline_json, sections_json, '{}' AS technical_json, stages_json, \
-                 CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds \
-                 FROM track_contexts WHERE analyzer_id = ?",
-            )
-            .bind(LOCAL_CONTEXT_ANALYZER_ID)
-            .fetch_all(&self.pool)
-            .await?;
-            rows.iter()
-                .map(|row| {
-                    let track_id = music_domain::TrackId::new(row.try_get("track_id")?)?;
-                    context_state_from_row(track_id, row).map_err(box_storage)
                 })
                 .collect()
         })
@@ -364,55 +330,38 @@ impl LocalAnalysisRepository for SqliteStorage {
         })
     }
 
-    fn context_states<'a>(
-        &'a self,
-        analyzer_id: &'a str,
-    ) -> AssistantFuture<'a, Vec<ContextState>> {
+    fn context_state(
+        &self,
+        track_id: music_domain::TrackId,
+    ) -> AssistantFuture<'_, Option<ContextState>> {
         Box::pin(async move {
-            if analyzer_id != LOCAL_CONTEXT_ANALYZER_ID {
-                return Err(box_storage(StorageError::InvalidAssistantRecord(
-                    "context analyzer id is invalid",
-                )));
-            }
+            let row = sqlx::query(CONTEXT_OF_TRACK)
+                .bind(track_id.get())
+                .bind(LOCAL_CONTEXT_ANALYZER_ID)
+                .fetch_optional(&self.pool)
+                .await?;
+            row.map(|row| context_state_from_row(track_id, &row).map_err(box_storage))
+                .transpose()
+        })
+    }
+
+    fn context_evidence(&self) -> AssistantFuture<'_, Vec<ContextState>> {
+        Box::pin(async move {
             let rows = sqlx::query(
-                "SELECT track_id, source_signature, job_id, completeness, \
-                 summary_json, timeline_json, sections_json, technical_json, stages_json, \
+                "SELECT track_id, source_signature, job_id, completeness, summary_json, \
+                 '[]' AS timeline_json, sections_json, '{}' AS technical_json, stages_json, \
                  CAST(strftime('%s', updated_at) AS INTEGER) AS updated_at_unix_seconds \
-                 FROM track_contexts WHERE analyzer_id = ? ORDER BY track_id",
+                 FROM track_contexts WHERE analyzer_id = ?",
             )
-            .bind(analyzer_id)
+            .bind(LOCAL_CONTEXT_ANALYZER_ID)
             .fetch_all(&self.pool)
-            .await
-            .map_err(box_storage)?;
+            .await?;
             rows.iter()
                 .map(|row| {
-                    let raw_id: i64 = row.try_get("track_id").map_err(StorageError::from)?;
-                    Ok(ContextState {
-                        track_id: music_domain::TrackId::new(raw_id).map_err(|_| {
-                            StorageError::InvalidAssistantRecord("context track id is invalid")
-                        })?,
-                        source_signature: row
-                            .try_get("source_signature")
-                            .map_err(StorageError::from)?,
-                        job_id: row.try_get("job_id").map_err(StorageError::from)?,
-                        completeness: row.try_get("completeness").map_err(StorageError::from)?,
-                        summary_json: row.try_get("summary_json").map_err(StorageError::from)?,
-                        timeline_json: row.try_get("timeline_json").map_err(StorageError::from)?,
-                        sections_json: row.try_get("sections_json").map_err(StorageError::from)?,
-                        technical_json: row
-                            .try_get("technical_json")
-                            .map_err(StorageError::from)?,
-                        stages_json: row.try_get("stages_json").map_err(StorageError::from)?,
-                        updated_at_unix_seconds: row
-                            .try_get::<Option<i64>, _>("updated_at_unix_seconds")
-                            .map_err(StorageError::from)?
-                            .ok_or(StorageError::InvalidAssistantRecord(
-                                "context timestamp is invalid",
-                            ))?,
-                    })
+                    let track_id = music_domain::TrackId::new(row.try_get("track_id")?)?;
+                    context_state_from_row(track_id, row).map_err(box_storage)
                 })
-                .collect::<Result<Vec<_>, StorageError>>()
-                .map_err(box_storage)
+                .collect()
         })
     }
 
@@ -1032,10 +981,8 @@ mod tests {
                 .await?
                 .is_empty()
         );
-        let states =
-            LocalAnalysisRepository::context_states(&storage, LOCAL_CONTEXT_ANALYZER_ID).await?;
-        assert_eq!(states.len(), 1);
-        assert_eq!(states[0].completeness, "full");
+        let state = storage.context_state(track.id).await?.ok_or("context")?;
+        assert_eq!(state.completeness, "full");
         sqlx::query("UPDATE tracks SET mtime = 21 WHERE id = ?")
             .bind(track.id.get())
             .execute(&storage.pool)
@@ -1091,10 +1038,7 @@ mod tests {
             )
             .await?
         );
-        let context_state =
-            LocalAnalysisRepository::context_states(&storage, LOCAL_CONTEXT_ANALYZER_ID)
-                .await?
-                .remove(0);
+        let context_state = storage.context_state(track.id).await?.ok_or("context")?;
         let current_context = parse_context_state(&context_state).ok_or("context did not parse")?;
         let role_fingerprint = "a".repeat(64);
         let vocabulary_fingerprint = "b".repeat(64);
@@ -1159,10 +1103,10 @@ mod tests {
         Ok(())
     }
 
-    /// The narrow queries must agree with the service that reads complete
+    /// The totals, details and model evidence must describe the stored
     /// documents, whatever state each track is in.
     #[tokio::test]
-    async fn the_overview_agrees_with_complete_documents()
+    async fn narrow_reads_agree_with_the_stored_documents()
     -> Result<(), Box<dyn Error + Send + Sync>> {
         use std::sync::Arc;
 
@@ -1238,34 +1182,75 @@ mod tests {
             VoiceAnalyzerStatus::unavailable_with_signature("offline", &voice),
             VoiceAnalyzerStatus::not_configured(),
         ] {
-            let complete =
-                LocalAnalysisService::with_voice_analyzer(storage.clone(), analyzer.clone());
             let overview = ContextOverviewService::new(storage.clone(), analyzer.clone());
+            let current: &[i64] = if analyzer.source_signature.is_some() {
+                &[2, 3, 4, 5, 6, 7, 8]
+            } else {
+                &[]
+            };
             let summary = overview.summary().await?;
-            assert_eq!(summary, complete.context_summary().await?);
-            if analyzer.is_ready() {
+            assert_eq!(summary.library_tracks, 12);
+            assert_eq!(summary.analyzed_tracks, current.len());
+            assert_eq!(summary.voice_detection.enabled, analyzer.is_ready());
+            if analyzer.source_signature.is_some() {
                 assert_eq!((summary.full_tracks, summary.partial_tracks), (5, 2));
                 assert_eq!((summary.stale_tracks, summary.failed_tracks), (3, 2));
-                assert_eq!(summary.voice_detection.completed_tracks, 3);
-                assert_eq!(summary.voice_detection.failed_tracks, 1);
-            } else if analyzer.source_signature.is_none() {
-                assert_eq!((summary.analyzed_tracks, summary.stale_tracks), (0, 10));
+                assert_eq!(summary.missing_tracks, 3);
+            } else {
+                assert_eq!((summary.stale_tracks, summary.failed_tracks), (10, 0));
+                assert_eq!(summary.missing_tracks, 12);
             }
-            let mut statuses = std::collections::BTreeSet::new();
+            let voice_counts = if analyzer.is_ready() { (3, 1) } else { (0, 0) };
+            assert_eq!(
+                (
+                    summary.voice_detection.completed_tracks,
+                    summary.voice_detection.failed_tracks
+                ),
+                voice_counts
+            );
+
+            let evidence =
+                LocalAnalysisService::with_voice_analyzer(storage.clone(), analyzer.clone())
+                    .current_evidence(&tracks)
+                    .await?;
+            assert_eq!(
+                evidence.keys().map(|id| id.get()).collect::<Vec<_>>(),
+                current
+            );
             for track in &tracks {
-                let detail = overview.detail(track.id).await?;
-                assert_eq!(detail, complete.context_detail(track.id).await?);
-                statuses.insert(detail.ok_or("detail")?.status);
+                let id = track.id.get();
+                let detail = overview.detail(track.id).await?.ok_or("detail")?;
+                let status = match (id, analyzer.source_signature.is_some()) {
+                    (1, _) | (12, false) => "missing",
+                    (3 | 6, true) => "partial",
+                    (10 | 12, true) => "failed",
+                    (9 | 11, true) | (_, false) => "stale",
+                    _ => "full",
+                };
+                assert_eq!(detail.status, status, "track {id}");
+                assert_eq!(detail.error.is_some(), status == "failed");
+                let Some(evidence) = evidence.get(&track.id) else {
+                    assert!(detail.summary.is_none() && detail.timeline.is_empty());
+                    continue;
+                };
+                let state = storage.context_state(track.id).await?.ok_or("context")?;
+                let mut complete = parse_context_state(&state).ok_or("document")?;
+                assert_eq!(complete.timeline.len(), 1);
+                assert_eq!(detail.timeline, complete.timeline);
+                assert_eq!(detail.sections, complete.sections);
+                assert_eq!(detail.summary.as_ref(), Some(&complete.summary));
+                assert_eq!(detail.technical.as_ref(), Some(&complete.technical));
+                assert_eq!(detail.stages.as_ref(), Some(&complete.stages));
+                // A result is stored only if the complete document still gives
+                // the signature that its run derived from the evidence.
+                let signature = |context| {
+                    model_tag_source_signature(track, "role", "vocabulary", Some(context), None)
+                };
+                assert_eq!(signature(evidence)?, signature(&complete)?);
+                complete.timeline.clear();
+                complete.technical.clear();
+                assert_eq!(evidence, &complete);
             }
-            if analyzer.is_ready() {
-                assert_eq!(statuses.len(), 5, "{statuses:?}");
-            }
-            let mut contexts = complete.current_contexts(&tracks).await?;
-            for context in contexts.values_mut() {
-                context.timeline.clear();
-                context.technical.clear();
-            }
-            assert_eq!(overview.current_evidence(&tracks).await?, contexts);
         }
         let unknown = music_domain::TrackId::new(99)?;
         let overview = ContextOverviewService::new(storage, VoiceAnalyzerStatus::ready(&voice));

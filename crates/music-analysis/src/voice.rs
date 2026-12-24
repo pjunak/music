@@ -194,10 +194,7 @@ impl VoiceBackend {
         if model_hash != VOICE_MODEL_SHA256 {
             return unavailable_backend("unsupported_model", &model_hash);
         }
-        let worker_factory = VoiceWorkerFactory {
-            model_path: model_path.to_owned(),
-            ffmpeg: ffmpeg.into(),
-        };
+        let worker_factory = VoiceWorkerFactory::new(model_path, ffmpeg);
         if worker_factory.start().is_err() {
             return unavailable_backend("runtime_missing", &model_hash);
         }
@@ -225,6 +222,14 @@ pub struct VoiceWorkerFactory {
 }
 
 impl VoiceWorkerFactory {
+    #[must_use]
+    pub fn new(model_path: impl Into<PathBuf>, ffmpeg: impl Into<PathBuf>) -> Self {
+        Self {
+            model_path: model_path.into(),
+            ffmpeg: ffmpeg.into(),
+        }
+    }
+
     /// Start one model-owning worker for a bounded voice-analysis pass.
     /// Dropping the returned worker joins its thread and releases the compiled
     /// graph instead of retaining model memory for the server's lifetime.

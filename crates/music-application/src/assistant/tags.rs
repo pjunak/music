@@ -577,7 +577,7 @@ impl AssistantService {
         let guard = self.model_review_guard().await?;
         let contexts = if let Some((_, analysis)) = &self.model_review {
             analysis
-                .current_contexts(
+                .current_evidence(
                     &tracks
                         .iter()
                         .map(|track| track.track.clone())

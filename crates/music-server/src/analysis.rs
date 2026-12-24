@@ -12,10 +12,11 @@ use music_analysis::{
 };
 use music_application::assistant::{
     AnalysisFailureState, AnalysisFailureWrite, AssistantDependencyError, ContextScope,
-    ContextState, ContextWrite, CurrentTrackContext, LIBRARY_CONTEXT_JOB_KIND,
-    LOCAL_CONTEXT_ANALYZER_ID, LOCAL_CONTEXT_IMPLEMENTATION_ID, LocalAnalysisRepository,
-    VoiceAnalyzerState, VoiceAnalyzerStatus, context_source_signature, parse_context_state,
+    ContextState, ContextWrite, LIBRARY_CONTEXT_JOB_KIND, LOCAL_CONTEXT_ANALYZER_ID,
+    LOCAL_CONTEXT_IMPLEMENTATION_ID, VoiceAnalyzerState, VoiceAnalyzerStatus,
+    context_source_signature, parse_context_state,
 };
+use music_application::context_overview::{ContextHeader, ContextOverviewRepository};
 use music_application::jobs::{
     JobCheckpointPolicy, JobDefinition, JobExecutionContext, JobHandler, JobHandlerError,
     JobHandlerFuture, JobLane, JobProgress, parse_parameters,
@@ -47,7 +48,7 @@ enum AudioSource {
 
 #[derive(Debug)]
 pub(crate) struct ContextAnalysisJobHandler {
-    repository: Arc<dyn LocalAnalysisRepository>,
+    repository: Arc<dyn ContextOverviewRepository>,
     root: LibraryRoot,
     originals: Option<LibraryRoot>,
     executor: AnalysisExecutor,
@@ -58,7 +59,7 @@ pub(crate) struct ContextAnalysisJobHandler {
 
 impl ContextAnalysisJobHandler {
     pub(crate) fn new(
-        repository: Arc<dyn LocalAnalysisRepository>,
+        repository: Arc<dyn ContextOverviewRepository>,
         root: LibraryRoot,
         originals: Option<LibraryRoot>,
         executor: AnalysisExecutor,
@@ -282,7 +283,7 @@ impl JobHandler for ContextAnalysisJobHandler {
 
             let final_states = self
                 .repository
-                .context_states(LOCAL_CONTEXT_ANALYZER_ID)
+                .context_headers()
                 .await
                 .map_err(storage_failed)?;
             let final_failures = self
@@ -337,7 +338,7 @@ struct SignalOutcome {
 /// The audio pass as stored after signal analysis, and the voice work left.
 struct VoicePlan {
     audio: ContextPassProgress,
-    work: Vec<(music_domain::TrackId, AudioSource, ContextState)>,
+    work: Vec<(music_domain::TrackId, AudioSource, String)>,
     completed: usize,
     failed: usize,
     skipped: usize,
@@ -371,12 +372,9 @@ impl ContextRun<'_> {
 
     async fn stored_states(
         &self,
-    ) -> Result<(Vec<ContextState>, Vec<AnalysisFailureState>), JobHandlerError> {
+    ) -> Result<(Vec<ContextHeader>, Vec<AnalysisFailureState>), JobHandlerError> {
         let repository = &self.handler.repository;
-        let states = repository
-            .context_states(LOCAL_CONTEXT_ANALYZER_ID)
-            .await
-            .map_err(storage_failed)?;
+        let states = repository.context_headers().await.map_err(storage_failed)?;
         let failures = repository
             .analysis_failures(LOCAL_CONTEXT_ANALYZER_ID)
             .await
@@ -448,18 +446,13 @@ impl ContextRun<'_> {
             let signature = self.signature(track)?;
             let state = state_by_track.get(&track.id).copied();
             let failure = failure_by_track.get(&track.id).copied();
-            let parsed = state
-                .filter(|state| state.source_signature == signature)
-                .and_then(parse_context_state);
+            let current = state.filter(|state| state.source_signature == signature);
             let current_failure =
                 failure.is_some_and(|failure| failure.source_signature == signature);
-            let completed_by_job = state.is_some_and(|state| {
-                state.job_id == job_id
-                    && state.source_signature == signature
-                    && parse_context_state(state).is_some()
-            }) || failure.is_some_and(|failure| {
-                failure.job_id == job_id && failure.source_signature == signature
-            });
+            let completed_by_job = current.is_some_and(|state| state.job_id == job_id)
+                || failure.is_some_and(|failure| {
+                    failure.job_id == job_id && failure.source_signature == signature
+                });
             if completed_by_job {
                 plan.checkpointed = plan.checkpointed.saturating_add(1);
             }
@@ -467,15 +460,13 @@ impl ContextRun<'_> {
             // A partial row is the durable boundary between the signal and
             // voice passes. Preserve it even for a forced retry so a
             // cancelled voice pass never causes another signal decode.
-            let signal_is_current = parsed.as_ref().is_some_and(|parsed| {
-                parsed.completeness == "partial" || !force || completed_by_job || completed_by_retry
+            let signal_is_current = current.is_some_and(|state| {
+                state.completeness == "partial" || !force || completed_by_job || completed_by_retry
             });
             if signal_is_current && !current_failure {
                 plan.completed = plan.completed.saturating_add(1);
                 if self.voice_enabled
-                    && state
-                        .zip(parsed.as_ref())
-                        .is_some_and(|(state, parsed)| voice_needs_attempt(parsed, state, job_id))
+                    && current.is_some_and(|state| voice_needs_attempt(state, job_id))
                 {
                     plan.pending_voice = plan.pending_voice.saturating_add(1);
                 }
@@ -656,23 +647,21 @@ impl ContextRun<'_> {
         };
         for track in tracks {
             let signature = self.signature(track)?;
-            let current_state = state_by_track
+            if let Some(state) = state_by_track
                 .get(&track.id)
-                .copied()
-                .filter(|state| state.source_signature == signature);
-            let parsed = current_state.and_then(parse_context_state);
-            if let (Some(state), Some(parsed)) = (current_state, parsed) {
+                .filter(|state| state.source_signature == signature)
+            {
                 audio_completed = audio_completed.saturating_add(1);
                 if self.voice_enabled {
-                    if voice_needs_attempt(&parsed, state, self.job_id()) {
+                    if voice_needs_attempt(state, self.job_id()) {
                         plan.work.push((
                             track.id,
                             ContextAnalysisJobHandler::audio_source(track),
-                            state.clone(),
+                            signature,
                         ));
                         continue;
                     }
-                    match context_voice_stage_status(&parsed) {
+                    match state.voice_status.as_deref() {
                         Some("unavailable") => plan.failed = plan.failed.saturating_add(1),
                         Some("not_configured") | None => {
                             plan.skipped = plan.skipped.saturating_add(1);
@@ -752,7 +741,7 @@ impl ContextRun<'_> {
 
         let started = Instant::now();
         let mut performance = VoicePerformanceAggregate::default();
-        for (track_id, track_path, state) in work {
+        for (track_id, track_path, signature) in work {
             self.context
                 .check_cancelled()
                 .await
@@ -786,10 +775,21 @@ impl ContextRun<'_> {
             performance.observe(document.elapsed_seconds);
             let classified =
                 document.summary.get("status").and_then(Value::as_str) == Some("classified");
-            if self
-                .store(&context_with_voice(track_id, &state, document)?)
-                .await?
-            {
+            let state = self
+                .handler
+                .repository
+                .context_state(track_id)
+                .await
+                .map_err(storage_failed)?
+                .filter(|state| state.source_signature == signature);
+            let stored = match state {
+                Some(state) => {
+                    self.store(&context_with_voice(track_id, &state, document)?)
+                        .await?
+                }
+                None => false,
+            };
+            if stored {
                 if classified {
                     completed = completed.saturating_add(1);
                 } else {
@@ -931,7 +931,7 @@ fn failures_by_track(
     states.iter().map(|state| (state.track_id, state)).collect()
 }
 
-fn context_by_track(states: &[ContextState]) -> BTreeMap<music_domain::TrackId, &ContextState> {
+fn context_by_track(states: &[ContextHeader]) -> BTreeMap<music_domain::TrackId, &ContextHeader> {
     states.iter().map(|state| (state.track_id, state)).collect()
 }
 
@@ -1011,19 +1011,10 @@ fn context_checkpoint(
     }))
 }
 
-fn context_voice_stage_status(context: &CurrentTrackContext) -> Option<&str> {
-    context
-        .stages
-        .get("voice")
-        .and_then(Value::as_object)
-        .and_then(|stage| stage.get("status"))
-        .and_then(Value::as_str)
-}
-
-fn voice_needs_attempt(context: &CurrentTrackContext, state: &ContextState, job_id: &str) -> bool {
+fn voice_needs_attempt(state: &ContextHeader, job_id: &str) -> bool {
     // Failures are complete factual checkpoints, not successful voice results.
     // A new requested job can retry them; recovery of the same job cannot loop.
-    match context_voice_stage_status(context) {
+    match state.voice_status.as_deref() {
         Some("pending") => true,
         Some("unavailable") => state.job_id != job_id,
         _ => false,
@@ -1070,7 +1061,7 @@ fn context_with_voice(
 
 fn context_result(
     tracks: &[music_domain::IndexedTrack],
-    states: &[ContextState],
+    states: &[ContextHeader],
     failures: &[AnalysisFailureState],
     job_id: &str,
     scope: &ContextScopeParameters,
@@ -1095,9 +1086,10 @@ fn context_result(
                 .map_err(|error| {
                     JobHandlerError::with_reason("track context fingerprint failed", &error)
                 })?;
-        let current = state_by_track.get(&track.id).copied().filter(|state| {
-            state.source_signature == signature && parse_context_state(state).is_some()
-        });
+        let current = state_by_track
+            .get(&track.id)
+            .copied()
+            .filter(|state| state.source_signature == signature);
         if let Some(state) = current {
             if state.job_id == job_id {
                 updated = updated.saturating_add(1);
