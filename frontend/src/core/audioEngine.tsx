@@ -19,6 +19,12 @@ function isThisDevicePlaying(): boolean {
   return useUiStore.getState().forceLocalPlayback;
 }
 
+/** True when what this device's player does may change the room: a signed-in
+ *  active output. A guest speaker only listens. */
+function speaksForTheRoom(): boolean {
+  return useAuthStore.getState().status === "authenticated" && selectIsMyOutput(usePlayerStore.getState());
+}
+
 /** Mounts the three hidden `<audio>` elements (two ambient for crossfade,
  *  one interrupt) and forwards player state + WS events to the engine.
  *  Renders no visible UI of its own. */
@@ -36,19 +42,34 @@ export function AudioEngine() {
     playbackEngine.setInterruptElement(interruptRef.current);
     playbackEngine.setHandlers({
       onSkipNext: (fromTrackId, epoch) => {
-        if (useAuthStore.getState().status !== "authenticated" || !selectIsMyOutput(usePlayerStore.getState())) return;
+        if (!speaksForTheRoom()) return;
         wsClient.send({ type: "ambient_skip_next", from_track_id: fromTrackId, position_epoch: epoch });
       },
       onInterruptSkipNext: (fromTrackId, epoch) => {
-        if (useAuthStore.getState().status !== "authenticated" || !selectIsMyOutput(usePlayerStore.getState())) return;
+        if (!speaksForTheRoom()) return;
         wsClient.send({ type: "interrupt_skip_next", from_track_id: fromTrackId, position_epoch: epoch });
       },
       onPositionReport: (ms, trackId, epoch) => {
         if (!selectIsMyOutput(usePlayerStore.getState())) return;
         wsClient.send({ type: "position_report", position_ms: ms, track_id: trackId, position_epoch: epoch });
       },
+      // A media key, a headset button or the system itself: what it did to
+      // this speaker applies to the room, like the footer's own buttons.
+      onOutsidePause: () => {
+        if (!speaksForTheRoom()) return;
+        wsClient.send({ type: "pause" });
+      },
+      onOutsidePlay: () => {
+        if (!speaksForTheRoom()) return;
+        wsClient.send({ type: "resume" });
+      },
     });
+    const onPageHide = () => {
+      playbackEngine.leavePage();
+    };
+    window.addEventListener("pagehide", onPageHide);
     return () => {
+      window.removeEventListener("pagehide", onPageHide);
       playbackEngine.destroy();
     };
   }, []);

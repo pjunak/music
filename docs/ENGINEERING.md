@@ -150,6 +150,10 @@ is selected using [the validation matrix](VALIDATION.md).
   speaker. A fresh page load restores nothing.
 - `is_playing` belongs to the ambient lane. An interrupt neither needs nor sets
   it, so paused music stays paused after a stinger.
+- A pause or play that a signed-in browser output receives from outside the app
+  (a media key, a headset button, the system) applies to the room, like the
+  footer's buttons. The output then follows the room's state. On a guest speaker
+  it stays local.
 - A position report names its track; one for a track the lane has left is
   dropped rather than applied to the next track.
 

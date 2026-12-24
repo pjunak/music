@@ -228,6 +228,10 @@ export class PlaybackEngine {
     interrupt: boolean;
   } | null = null;
 
+  /** Elements this engine has told to play. A pause or play that disagrees
+   *  came from outside: a media key, a headset button, the system. */
+  private readonly toldToPlay = new Set<HTMLAudioElement>();
+
   private isMyOutput = false;
 
   private crossfadeMs = 0;
@@ -242,6 +246,9 @@ export class PlaybackEngine {
    *  to so the server can drop a report that crossed a track change.
    *  Best-effort: the server clock ticks on its own, reports only correct drift. */
   private onPositionReport: ((ms: number, trackId: number, epoch: number) => void) | null = null;
+  /** The browser paused or started the playing lane by itself. */
+  private onOutsidePause: (() => void) | null = null;
+  private onOutsidePlay: (() => void) | null = null;
 
   // ----- wiring -------------------------------------------------------
 
@@ -280,6 +287,8 @@ export class PlaybackEngine {
     this.ambientB = { el: b, gainNode: gainB, source: sourceB, rampToken: 0, loadedUrl: null };
     attachErrorLogger("ambientA", a);
     attachErrorLogger("ambientB", b);
+    this.watchOutsideControl(a);
+    this.watchOutsideControl(b);
   }
 
   setInterruptElement(el: HTMLAudioElement): void {
@@ -299,16 +308,53 @@ export class PlaybackEngine {
     }
     this.interrupt = { el, gainNode, source, rampToken: 0, loadedUrl: null };
     attachErrorLogger("interrupt", el);
+    this.watchOutsideControl(el);
+  }
+
+  /** Pass on a pause or play that came from outside this engine. The element
+   *  itself follows the room again once the server has answered. */
+  private watchOutsideControl(el: HTMLAudioElement): void {
+    el.addEventListener("pause", () => {
+      if (!this.toldToPlay.has(el) || !el.paused) return;
+      // The browser also pauses an element that ended or left the page.
+      if (el.ended || !el.isConnected) return;
+      this.toldToPlay.delete(el);
+      if (this.occurrence?.el === el) this.onOutsidePause?.();
+    });
+    el.addEventListener("play", () => {
+      if (this.toldToPlay.has(el) || el.paused) return;
+      const isLane = this.occurrence?.el === el;
+      // A paused room starts from its own state, on every output at once. The
+      // browser can also restart a channel that has already faded out.
+      if (isLane && this.lastIsPlaying) this.toldToPlay.add(el);
+      else this.pauseElement(el);
+      if (isLane) this.onOutsidePlay?.();
+    });
+  }
+
+  /** The page is being left. A browser that keeps it for the Back button
+   *  silences it and reports that pause on return; nobody asked for it. */
+  leavePage(): void {
+    this.toldToPlay.clear();
+  }
+
+  private pauseElement(el: HTMLAudioElement): void {
+    this.toldToPlay.delete(el);
+    el.pause();
   }
 
   setHandlers(handlers: {
     onSkipNext: (fromTrackId: number, epoch: number) => void;
     onInterruptSkipNext: (fromTrackId: number, epoch: number) => void;
     onPositionReport: (ms: number, trackId: number, epoch: number) => void;
+    onOutsidePause: () => void;
+    onOutsidePlay: () => void;
   }): void {
     this.onSkipNext = handlers.onSkipNext;
     this.onInterruptSkipNext = handlers.onInterruptSkipNext;
     this.onPositionReport = handlers.onPositionReport;
+    this.onOutsidePause = handlers.onOutsidePause;
+    this.onOutsidePlay = handlers.onOutsidePlay;
   }
 
   destroy(): void {
@@ -572,7 +618,10 @@ export class PlaybackEngine {
     if (newInterruptId !== null && newInterruptId === prevInterruptId && state.interrupt) {
       const el = this.interrupt?.el;
       this.applyEpochSeek(el ?? null, prevEpoch, epoch, state.interrupt.position_ms);
-      if (prevEpoch !== epoch && el?.paused && !el.ended) this.safePlay("interrupt (restart)", el);
+      // Pausing the room does not stop an interrupt, but the browser can. Play
+      // starts it again.
+      const restart = prevEpoch !== epoch || (newIsPlaying && !this.lastIsPlaying);
+      if (restart && el?.paused && !el.ended) this.safePlay("interrupt (restart)", el);
     } else if (
       newInterruptId === null &&
       newAmbientId !== null &&
@@ -686,7 +735,7 @@ export class PlaybackEngine {
    *  re-claim triggers a fresh load (a bare `pause()` leaves the old src, and
    *  `loadInto`'s URL short-circuit would then skip the reload). */
   private unloadElement(ch: { el: HTMLAudioElement; loadedUrl: string | null }): void {
-    ch.el.pause();
+    this.pauseElement(ch.el);
     ch.el.removeAttribute("src");
     ch.el.load();
     ch.loadedUrl = null;
@@ -757,7 +806,7 @@ export class PlaybackEngine {
   }
 
   private loadInto(ch: AmbientChannel, streamUrl: string): void {
-    ch.el.pause();
+    this.pauseElement(ch.el);
     if (ch.loadedUrl !== streamUrl) {
       ch.el.src = streamUrl;
       ch.el.load();
@@ -806,7 +855,7 @@ export class PlaybackEngine {
     this.positionElement(other.el, startS);
     this.safePlay("ambient (incoming)", other.el);
     this.rampGain(current, current.gainNode.gain.value, 0, crossfadeMs, () => {
-      current.el.pause();
+      this.pauseElement(current.el);
     });
     this.rampGain(other, 0, 1, crossfadeMs);
     this.currentSlot = this.currentSlot === "A" ? "B" : "A";
@@ -818,8 +867,8 @@ export class PlaybackEngine {
   }
 
   private pauseAmbient(): void {
-    this.ambientA?.el.pause();
-    this.ambientB?.el.pause();
+    if (this.ambientA) this.pauseElement(this.ambientA.el);
+    if (this.ambientB) this.pauseElement(this.ambientB.el);
   }
 
   private stopAmbient(): void {
@@ -895,6 +944,7 @@ export class PlaybackEngine {
     if (!el.src) return;
     const ctx = this.audioContext;
     const startPlay = () => {
+      this.toldToPlay.add(el);
       void el
         .play()
         .then(() => {
