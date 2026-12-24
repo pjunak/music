@@ -325,6 +325,36 @@ mod tests {
         assert!(parse_preset_document(bad_preset, "bad").is_err());
     }
 
+    /// A hand-edited file may leave a list or section blank; that means empty.
+    #[test]
+    fn blank_lists_and_sections_are_empty() -> Result<(), Box<dyn Error>> {
+        let mode =
+            "id: a\nname: A\npanels:\nplaylist_categories: ~\ninterrupts: null\nintegrations:\n";
+        let written = "id: a\nname: A\n";
+        assert_eq!(
+            parse_mode_document(mode, "a")?,
+            parse_mode_document(written, "a")?
+        );
+        assert_eq!(
+            parse_soundboard_document("categories:\n", "a")?,
+            parse_soundboard_document("{}", "a")?
+        );
+        let items = parse_soundboard_document(
+            "categories:\n  - id: hits\n    name: Hits\n    items:\n",
+            "a",
+        )?;
+        assert!(items.categories[0].items.is_empty());
+        assert_eq!(
+            parse_cue_document("name: A\nsfx:\nloops:\n", "a")?,
+            parse_cue_document("name: A\n", "a")?
+        );
+        assert_eq!(
+            parse_preset_document("name: A\neffects:\n", "a")?,
+            parse_preset_document("name: A\n", "a")?
+        );
+        Ok(())
+    }
+
     fn expected_id(case: &AuthoredCase) -> Result<String, io::Error> {
         let path = Path::new(&case.path);
         let component = if case.kind == "mode" {

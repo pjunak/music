@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -29,6 +29,16 @@ pub use mutation::{
 const MODE_COMMAND_CAPACITY: usize = 16;
 const MAX_MODE_ERRORS: usize = 128;
 const MAX_MODE_ERROR_CHARS: usize = 512;
+
+/// Mode files are edited by hand, where a list or section left blank reads as
+/// null and means empty.
+fn blank_as_empty<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InterruptDocument {
@@ -63,13 +73,13 @@ pub struct ModeDocument {
     pub name: String,
     #[serde(default)]
     pub theme: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub panels: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub playlist_categories: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub interrupts: Vec<InterruptDocument>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub integrations: IntegrationsDocument,
     #[serde(default)]
     pub default_crossfade_ms: i64,
@@ -99,7 +109,7 @@ pub struct SoundboardItemDocument {
 pub struct SoundboardCategoryDocument {
     pub id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub items: Vec<SoundboardItemDocument>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -111,7 +121,7 @@ pub struct SoundboardDocument {
     pub id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub categories: Vec<SoundboardCategoryDocument>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -153,9 +163,9 @@ pub struct CueDocument {
     pub start_index: u64,
     #[serde(default)]
     pub start_ms: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub sfx: Vec<CueSfxDocument>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub loops: Vec<CueLoopDocument>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -176,7 +186,7 @@ pub struct PresetDocument {
     pub name: String,
     #[serde(default)]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "blank_as_empty")]
     pub effects: Vec<EffectDocument>,
     #[serde(default)]
     pub crossfade_ms: Option<u64>,
