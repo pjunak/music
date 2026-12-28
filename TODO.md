@@ -54,12 +54,6 @@ and [interpretation limits](docs/LIBRARY_METADATA_PILOT.md#when-an-http-error-ha
 
 ## Conditional cleanup
 
-- **Remove the SPA end-of-track stall backstop.** The playback actor advances
-  tracks server-side. Once its production behavior is confirmed, delete
-  `maybeAdvanceAtEnd`, `endStallTime` and `END_STALL_EPSILON_S` from
-  `frontend/src/core/playbackEngine.ts`. Preserve the low-latency `ended` → skip
-  path and its `ADVANCE_DEBOUNCE_MS` guard.
-
 - **Drop the RUSTSEC-2026-0459 exception.** When a sqlx release allows
   `libsqlite3-sys` >= 0.39 (sqlx `main` already does), update sqlx, run
   `cargo update -p libsqlite3-sys` in the workspace and `fuzz/`, and remove the
